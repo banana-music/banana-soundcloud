@@ -6,6 +6,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse"],"name":"SoundCloud (unofficial)"}"#;
 
+const WINDOW_HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","account"],"name":"SoundCloud (unofficial)"}"#;
+
 fn start() -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-soundcloud"))
         .stdin(Stdio::piped())
@@ -55,6 +57,45 @@ fn hello_is_answered_then_shutdown_exits_cleanly_with_no_more_output() {
     assert!(
         rest(&mut stdout).is_empty(),
         "nothing follows the hello frame"
+    );
+}
+
+#[test]
+fn account_frames_are_answered_when_the_host_offers_the_sign_in_window() {
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    send(
+        &mut stdin,
+        r#"{"type":"hello","protocol":1,"banana":"0.2.0","signInWindow":true}"#,
+    );
+    assert_eq!(recv(&mut stdout), WINDOW_HELLO_REPLY);
+    // Before a token verifies, status and signIn say signed out and point back at the window.
+    send(&mut stdin, r#"{"type":"account","id":1,"action":"status"}"#);
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"account","id":1,"signedIn":false,"signInWindow":true}"#
+    );
+    send(&mut stdin, r#"{"type":"account","id":2,"action":"signIn"}"#);
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"account","id":2,"signedIn":false,"signInWindow":true}"#
+    );
+    send(
+        &mut stdin,
+        r#"{"type":"account","id":3,"action":"signOut"}"#,
+    );
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"account","id":3,"signedIn":false}"#
+    );
+    send(&mut stdin, r#"{"type":"shutdown"}"#);
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "shutdown exits with code 0");
+    assert!(
+        rest(&mut stdout).is_empty(),
+        "nothing follows the last account answer"
     );
 }
 
