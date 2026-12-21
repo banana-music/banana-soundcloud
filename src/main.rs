@@ -31,16 +31,26 @@ fn run() -> Result<(), String> {
         .next_frame()
         .map_err(read_error)?
         .ok_or("input ended before hello")?;
-    match decode_host(&first).map_err(|_| "malformed hello".to_string())? {
-        HostMessage::Hello { protocol, .. } if protocol == PROTOCOL => {}
+    let host_offers_window = match decode_host(&first).map_err(|_| "malformed hello".to_string())? {
+        HostMessage::Hello {
+            protocol,
+            sign_in_window,
+            ..
+        } if protocol == PROTOCOL => sign_in_window,
         HostMessage::Hello { protocol, .. } => {
             return Err(format!("host protocol {protocol} is not supported"));
         }
         _ => return Err("expected hello before any request".into()),
-    }
+    };
+    // The account capability is offered only when this host said it supports the sign-in window, so older hosts
+    // without the hello flag keep today's search-only behavior and never see an account answer.
     let hello = AddonMessage::Hello {
         protocol: PROTOCOL,
-        capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+        capabilities: CAPABILITIES
+            .iter()
+            .filter(|c| **c != "account" || host_offers_window)
+            .map(|c| c.to_string())
+            .collect(),
         name: Some(NAME.into()),
     };
     send(&mut writer, &hello)?;
@@ -55,6 +65,13 @@ fn run() -> Result<(), String> {
         let answer = match message {
             HostMessage::Shutdown => return Ok(()),
             HostMessage::Hello { .. } => return Err("duplicate hello".into()),
+            // Token handling lands in the next commit; until then a handover reports a signed-out account.
+            HostMessage::AccountToken { id, token: _ } => AddonMessage::Account {
+                id,
+                signed_in: false,
+                display: None,
+                sign_in_window: false,
+            },
             HostMessage::Search { id, query } => match cloud.search(&query) {
                 Ok(tracks) => AddonMessage::Results { id, tracks },
                 Err(failure) => failure.into_message(id),
