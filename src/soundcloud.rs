@@ -11,6 +11,7 @@ use crate::protocol::{
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -96,8 +97,24 @@ pub trait Http {
 }
 
 /// HTTPS client for the public SoundCloud pages and API.
-#[derive(Debug, Default)]
-pub struct RealHttp;
+#[derive(Clone, Debug)]
+pub struct RealHttp {
+    agent: ureq::Agent,
+}
+
+impl Default for RealHttp {
+    fn default() -> Self {
+        let agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(3)
+            .max_response_header_size(32 * 1024)
+            .http_status_as_error(false)
+            .user_agent(USER_AGENT)
+            .build()
+            .new_agent();
+        Self { agent }
+    }
+}
 
 impl Http for RealHttp {
     fn get(
@@ -107,17 +124,12 @@ impl Http for RealHttp {
         accept: &str,
         max_bytes: usize,
     ) -> Result<HttpResponse, HttpError> {
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .https_only(true)
-            .max_redirects(3)
-            .max_response_header_size(32 * 1024)
-            .http_status_as_error(false)
-            .user_agent(USER_AGENT)
-            .build()
-            .new_agent();
-        let response = agent
+        let response = self
+            .agent
             .get(url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .header("Accept", accept)
             .call()
             .map_err(|_| HttpError::Network)?;
@@ -145,10 +157,10 @@ impl Http for RealHttp {
     }
 }
 
-/// In-memory SoundCloud client. The web client id is discovered on first use and never written to disk.
+/// SoundCloud client with an in-memory web client id shared by its workers.
 pub struct SoundCloud<H: Http> {
     http: H,
-    client_id: Option<String>,
+    client_id: Arc<Mutex<Option<String>>>,
     budget: Duration,
 }
 
@@ -156,7 +168,7 @@ impl<H: Http> SoundCloud<H> {
     pub fn new(http: H) -> Self {
         Self {
             http,
-            client_id: None,
+            client_id: Arc::default(),
             budget: OPERATION_BUDGET,
         }
     }
@@ -166,8 +178,34 @@ impl<H: Http> SoundCloud<H> {
         self
     }
 
-    pub fn cached_client_id(&self) -> Option<&str> {
-        self.client_id.as_deref()
+    pub fn cached_client_id(&self) -> Option<String> {
+        self.client_id.lock().expect("client id cache").clone()
+    }
+
+    pub fn share(&self) -> Self
+    where
+        H: Clone,
+    {
+        Self {
+            http: self.http.clone(),
+            client_id: Arc::clone(&self.client_id),
+            budget: self.budget,
+        }
+    }
+
+    pub fn warm_client_id(&self, budget: Duration) -> Result<(), Failure> {
+        self.client_id(Instant::now() + budget).map(|_| ())
+    }
+
+    fn client_id(&self, deadline: Instant) -> Result<String, Failure> {
+        // Only discovery holds the lock across I/O. Requests using the id can run concurrently.
+        let mut cached = self.client_id.lock().expect("client id cache");
+        if let Some(id) = cached.as_ref() {
+            return Ok(id.clone());
+        }
+        let id = self.discover(deadline)?;
+        *cached = Some(id.clone());
+        Ok(id)
     }
 
     /// Searches tracks for a 1 to 120 byte query. Tracks missing a title, uploader or canonical permalink are dropped.
@@ -515,14 +553,7 @@ impl<H: Http> SoundCloud<H> {
     ) -> Result<Vec<u8>, Failure> {
         let mut refreshed = false;
         loop {
-            let client_id = match &self.client_id {
-                Some(id) => id.clone(),
-                None => {
-                    let id = self.discover(deadline)?;
-                    self.client_id = Some(id.clone());
-                    id
-                }
-            };
+            let client_id = self.client_id(deadline)?;
             let response = self.fetch(
                 &make_url(&client_id),
                 deadline,
@@ -534,7 +565,10 @@ impl<H: Http> SoundCloud<H> {
                 // The cached id stopped working: forget it, read a fresh one and try the same request once more.
                 401 | 403 if !refreshed => {
                     refreshed = true;
-                    self.client_id = None;
+                    let mut cached = self.client_id.lock().expect("client id cache");
+                    if cached.as_ref() == Some(&client_id) {
+                        *cached = None;
+                    }
                 }
                 401 | 403 => return Err(Failure::code(ErrorCode::Failed)),
                 status => return Err(status_failure(status, response.retry_after.as_deref())),
@@ -1143,11 +1177,13 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
+    #[derive(Clone)]
     enum Reply {
         Ok(u16, Option<&'static str>, &'static str),
         Network,
     }
 
+    #[derive(Clone)]
     struct FakeHttp {
         replies: RefCell<VecDeque<Reply>>,
         seen: RefCell<Vec<String>>,
@@ -1198,6 +1234,32 @@ mod tests {
     const RESOLVE_FIXTURE: &str = include_str!("../tests/fixtures/resolve_track.json");
     const OLD_ID: &str = "0123456789abcdef0123456789abcdef";
     const NEW_ID: &str = "fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn workers_share_warmed_and_refreshed_client_id() {
+        let mut search = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, SEARCH_FIXTURE),
+        ]));
+        let browse = search.share();
+        search.warm_client_id(Duration::from_secs(2)).unwrap();
+        assert_eq!(browse.cached_client_id().as_deref(), Some(OLD_ID));
+        assert!(!search.search("night drive").unwrap().is_empty());
+
+        let mut refresh = SoundCloud {
+            http: FakeHttp::new(vec![
+                Reply::Ok(401, None, ""),
+                Reply::Ok(200, None, HOME),
+                Reply::Ok(200, None, FRESH_JS),
+                Reply::Ok(200, None, SEARCH_FIXTURE),
+            ]),
+            client_id: Arc::clone(&browse.client_id),
+            budget: OPERATION_BUDGET,
+        };
+        assert!(!refresh.search("night drive").unwrap().is_empty());
+        assert_eq!(search.cached_client_id().as_deref(), Some(NEW_ID));
+    }
 
     #[test]
     fn permalinks_are_canonical_public_track_links() {
@@ -1365,7 +1427,7 @@ mod tests {
                 "{API_BASE}/search/tracks?q=night%20drive&client_id={NEW_ID}&limit=50&offset=0"
             )
         );
-        assert_eq!(cloud.cached_client_id(), Some(NEW_ID));
+        assert_eq!(cloud.cached_client_id().as_deref(), Some(NEW_ID));
         // The next search reuses the fresh id without visiting soundcloud.com again.
         cloud
             .http
@@ -1400,7 +1462,7 @@ mod tests {
                 Failure::code(ErrorCode::Failed)
             );
             assert_eq!(cloud.http.seen().len(), 6);
-            assert_eq!(cloud.cached_client_id(), Some(NEW_ID));
+            assert_eq!(cloud.cached_client_id().as_deref(), Some(NEW_ID));
         }
     }
 
@@ -1529,7 +1591,7 @@ mod tests {
         replies.push(Reply::Ok(200, None, SEARCH_FIXTURE));
         let mut cloud = SoundCloud::new(FakeHttp::new(replies));
         assert_eq!(cloud.search("x").unwrap().len(), 2);
-        assert_eq!(cloud.cached_client_id(), Some(NEW_ID));
+        assert_eq!(cloud.cached_client_id().as_deref(), Some(NEW_ID));
         assert_eq!(
             cloud.http.seen().len(),
             11,

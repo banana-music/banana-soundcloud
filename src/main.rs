@@ -2,12 +2,15 @@
 //! Only protocol frames go to stdout. Logs, if any, go to stderr, which the host discards.
 
 use banana_soundcloud::protocol::{
-    AccountAction, AccountToken, AddonMessage, CAPABILITIES, FrameError, FrameReader, HostMessage,
-    MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
+    AccountAction, AccountToken, AddonMessage, CAPABILITIES, ErrorCode, FrameError, FrameReader,
+    HostMessage, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
 };
-use banana_soundcloud::soundcloud::{RealHttp, SoundCloud};
+use banana_soundcloud::soundcloud::{Failure, RealHttp, SoundCloud, verify_web_session};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
 const NAME: &str = "SoundCloud (unofficial)";
 
@@ -21,13 +24,11 @@ fn main() -> ExitCode {
     }
 }
 
-use banana_soundcloud::soundcloud::verify_web_session;
-
 fn run() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = FrameReader::new(BufReader::new(stdin.lock()), MAX_TO_ADDON);
-    let mut writer = BufWriter::new(stdout.lock());
+    let writer = Arc::new(Mutex::new(BufWriter::new(stdout)));
 
     let first = reader
         .next_frame()
@@ -55,9 +56,71 @@ fn run() -> Result<(), String> {
             .collect(),
         name: Some(NAME.into()),
     };
-    send(&mut writer, &hello)?;
+    send(&mut *writer.lock().expect("stdout writer"), &hello)?;
 
-    let mut cloud = SoundCloud::new(RealHttp);
+    let cloud = SoundCloud::new(RealHttp::default());
+    let mut search_cloud = cloud.share();
+    let search_writer = Arc::clone(&writer);
+    // Banana matches replies by id, so browse and account replies can pass a running search.
+    // Keep the search backlog bounded even if the caller does not enforce its own limit.
+    let (searches, pending) = mpsc::sync_channel::<(u32, String)>(8);
+    thread::Builder::new()
+        .name("soundcloud-search".into())
+        .spawn(move || {
+            // A failed warmup leaves discovery to the next request. Its short budget keeps a
+            // search received immediately after hello within Banana's answer timeout.
+            let _ = search_cloud.warm_client_id(Duration::from_secs(2));
+            for (id, query) in pending {
+                let answer = match search_cloud.search(&query) {
+                    Ok(tracks) => AddonMessage::Results { id, tracks },
+                    Err(failure) => failure.into_message(id),
+                };
+                if send(&mut *search_writer.lock().expect("stdout writer"), &answer).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("start search worker: {error}"))?;
+    let general_writer = Arc::clone(&writer);
+    let (requests, general) = mpsc::sync_channel::<HostMessage>(8);
+    thread::Builder::new()
+        .name("soundcloud-browse".into())
+        .spawn(move || {
+            if let Err(error) = serve_general(general, cloud, host_offers_window, &general_writer) {
+                eprintln!("banana-soundcloud: {error}");
+            }
+        })
+        .map_err(|error| format!("start browse worker: {error}"))?;
+
+    while let Some(frame) = reader.next_frame().map_err(read_error)? {
+        match decode_host(&frame).map_err(|_| "malformed host message".to_string())? {
+            HostMessage::Shutdown => return Ok(()),
+            HostMessage::Hello { .. } => return Err("duplicate hello".into()),
+            HostMessage::Search { id, query } => match searches.try_send((id, query)) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    let answer = Failure::code(ErrorCode::Failed).into_message(id);
+                    send(&mut *writer.lock().expect("stdout writer"), &answer)?;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err("search worker stopped".into());
+                }
+            },
+            other => requests.try_send(other).map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "browse worker queue is full",
+                mpsc::TrySendError::Disconnected(_) => "browse worker stopped",
+            })?,
+        }
+    }
+    Ok(())
+}
+
+fn serve_general(
+    requests: mpsc::Receiver<HostMessage>,
+    mut cloud: SoundCloud<RealHttp>,
+    host_offers_window: bool,
+    writer: &Mutex<BufWriter<io::Stdout>>,
+) -> Result<(), String> {
     // The verified session lasts only for this run. The token zeroizes on drop and is never written anywhere.
     let mut session: Option<(AccountToken, Option<String>)> = None;
     let signed_out = |host_offers_window: bool| AddonMessage::Account {
@@ -66,15 +129,8 @@ fn run() -> Result<(), String> {
         display: None,
         sign_in_window: host_offers_window,
     };
-    loop {
-        let Some(frame) = reader.next_frame().map_err(read_error)? else {
-            // Standard input closed: the host is gone, so exit cleanly.
-            return Ok(());
-        };
-        let message = decode_host(&frame).map_err(|_| "malformed host message".to_string())?;
+    for message in requests {
         let answer = match message {
-            HostMessage::Shutdown => return Ok(()),
-            HostMessage::Hello { .. } => return Err("duplicate hello".into()),
             HostMessage::Account { id, action } => match action {
                 AccountAction::Status | AccountAction::SignIn => match &session {
                     Some((_, display)) => AddonMessage::Account {
@@ -125,10 +181,9 @@ fn run() -> Result<(), String> {
                     Err(failure) => failure.into_message(id),
                 }
             }
-            HostMessage::Search { id, query } => match cloud.search(&query) {
-                Ok(tracks) => AddonMessage::Results { id, tracks },
-                Err(failure) => failure.into_message(id),
-            },
+            HostMessage::Hello { .. } | HostMessage::Shutdown | HostMessage::Search { .. } => {
+                unreachable!("the frame reader handles these messages")
+            }
             HostMessage::Resolve { id, url } => match cloud.resolve(&url) {
                 Ok(tracks) => AddonMessage::Results { id, tracks },
                 Err(failure) => failure.into_message(id),
@@ -151,8 +206,9 @@ fn run() -> Result<(), String> {
                 Err(failure) => failure.into_message(id),
             },
         };
-        send(&mut writer, &answer)?;
+        send(&mut *writer.lock().expect("stdout writer"), &answer)?;
     }
+    Ok(())
 }
 
 fn read_error(error: FrameError) -> String {
