@@ -199,7 +199,12 @@ fn serve_general(
             },
             HostMessage::ArtistTracks { id, target, cursor } => {
                 match cloud.artist_tracks(&target, cursor.as_deref()) {
-                    Ok((tracks, next)) => AddonMessage::ArtistTracks { id, tracks, next },
+                    Ok(page) => AddonMessage::ArtistTracks {
+                        id,
+                        tracks: page.tracks,
+                        next: page.next,
+                        incomplete: page.incomplete,
+                    },
                     Err(failure) => failure.into_message(id),
                 }
             }

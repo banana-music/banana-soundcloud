@@ -352,19 +352,32 @@ impl<H: Http> SoundCloud<H> {
         &mut self,
         target: &str,
         cursor: Option<&str>,
-    ) -> Result<(Vec<Track>, Option<String>), Failure> {
+    ) -> Result<ArtistTracksPage, Failure> {
         let deadline = Instant::now() + self.budget;
+        let raw = target.trim();
+        if raw.is_empty() || raw.len() > MAX_URL_BYTES {
+            return Err(Failure::code(ErrorCode::Unsupported));
+        }
+        let user_ref = parse_user_ref(raw).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
+        // The owner in a permalink target is kept in the cursor, so a cursor made for one artist is never used for another.
+        let owner = match &user_ref {
+            UserRef::Permalink(permalink) => permalink.rsplit('/').next().unwrap_or("").to_owned(),
+            UserRef::Id(_) => String::new(),
+        };
         let (user_id, mut query) = match cursor {
             Some(cursor) => {
-                parse_tracks_cursor(cursor).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?
-            }
-            None => {
-                let raw = target.trim();
-                if raw.is_empty() || raw.len() > MAX_URL_BYTES {
+                let (user_id, cursor_owner, query) = parse_tracks_cursor(cursor)
+                    .ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
+                let same = match &user_ref {
+                    UserRef::Id(id) => *id == user_id,
+                    UserRef::Permalink(_) => cursor_owner.eq_ignore_ascii_case(&owner),
+                };
+                if !same {
                     return Err(Failure::code(ErrorCode::Unsupported));
                 }
-                let user_ref =
-                    parse_user_ref(raw).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
+                (user_id, query)
+            }
+            None => {
                 let id = match user_ref {
                     UserRef::Id(id) => id,
                     UserRef::Permalink(permalink) => {
@@ -396,7 +409,10 @@ impl<H: Http> SoundCloud<H> {
         };
         let path = format!("/users/{user_id}/tracks");
         let mut tracks: Vec<Track> = Vec::new();
+        // Every query this page asked for, so a pointer that leads back to one of them is caught and not followed.
+        let mut asked: HashSet<String> = HashSet::new();
         for _ in 0..MAX_TRACKS_REQUESTS {
+            asked.insert(query.clone());
             let base = format!("{API_BASE}{path}?{query}");
             let body = match self.api_get(
                 |client_id| append_client_id(&base, client_id),
@@ -406,7 +422,7 @@ impl<H: Http> SoundCloud<H> {
                 Ok(body) => body,
                 // What was fetched is kept, and the next page starts again from the request that failed.
                 Err(_) if !tracks.is_empty() => {
-                    return Ok((tracks, tracks_cursor(user_id, &query)));
+                    return Ok(ArtistTracksPage::more(tracks, user_id, &owner, &query));
                 }
                 Err(failure) => return Err(failure),
             };
@@ -417,14 +433,20 @@ impl<H: Http> SoundCloud<H> {
                 .and_then(Value::as_array)
                 .ok_or_else(|| Failure::code(ErrorCode::Failed))?;
             tracks.extend(items.iter().filter_map(map_track));
-            // No `next_href` is the end of the list.
-            let following = value
+            // No `next_href` is the end of the list. One that cannot be followed is not: the list goes on past what
+            // this add-on can reach, and the page is told so.
+            let Some(href) = value
                 .get("next_href")
                 .and_then(Value::as_str)
-                .and_then(|href| sanitize_next_href(href, &path))
-                .and_then(|href| Url::parse(&href).ok()?.query().map(str::to_owned));
+                .filter(|href| !href.is_empty())
+            else {
+                return Ok(ArtistTracksPage::end(tracks));
+            };
+            let following = sanitize_next_href(href, &path)
+                .and_then(|href| Url::parse(&href).ok()?.query().map(str::to_owned))
+                .filter(|following| !asked.contains(following));
             let Some(following) = following else {
-                return Ok((tracks, None));
+                return Ok(ArtistTracksPage::cut_short(tracks));
             };
             query = following;
             if tracks.len() >= TRACKS_PAGE || Instant::now() >= deadline {
@@ -432,7 +454,7 @@ impl<H: Http> SoundCloud<H> {
             }
         }
         // A page may be empty and still have more after it, when SoundCloud's own pages ran out the requests it was given.
-        Ok((tracks, tracks_cursor(user_id, &query)))
+        Ok(ArtistTracksPage::more(tracks, user_id, &owner, &query))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1258,18 +1280,68 @@ fn sanitize_next_href(next_href: &str, expected_path: &str) -> Option<String> {
     Some(clean.into())
 }
 
+/// One page of an artist's tracks: the tracks, where the page after starts, and whether the list goes on past what this
+/// add-on could reach (a pointer from SoundCloud that was too long, led back to a page already read, or was not SoundCloud's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtistTracksPage {
+    pub tracks: Vec<Track>,
+    pub next: Option<String>,
+    pub incomplete: bool,
+}
+
+impl ArtistTracksPage {
+    /// The real end of the list.
+    fn end(tracks: Vec<Track>) -> Self {
+        Self {
+            tracks,
+            next: None,
+            incomplete: false,
+        }
+    }
+
+    /// The list goes on, but not where this add-on can follow it.
+    fn cut_short(tracks: Vec<Track>) -> Self {
+        Self {
+            tracks,
+            next: None,
+            incomplete: true,
+        }
+    }
+
+    /// The page after starts at SoundCloud's `query`. A cursor too long for Banana cuts the list short instead.
+    fn more(tracks: Vec<Track>, user_id: u64, owner: &str, query: &str) -> Self {
+        match tracks_cursor(user_id, owner, query) {
+            Some(next) => Self {
+                tracks,
+                next: Some(next),
+                incomplete: false,
+            },
+            None => Self::cut_short(tracks),
+        }
+    }
+}
+
 /// The cursor for the page that starts at SoundCloud's `query` (taken from a `next_href` that [`sanitize_next_href`] checked
-/// and stripped of `client_id`): the user's id, then that query. `None` when it is too long for Banana, which ends the list.
-fn tracks_cursor(user_id: u64, query: &str) -> Option<String> {
-    let cursor = format!("{user_id}~{query}");
+/// and stripped of `client_id`): the user's id, the owner in the link the page was asked for (empty for an id), then that
+/// query. `None` when it is too long for Banana.
+fn tracks_cursor(user_id: u64, owner: &str, query: &str) -> Option<String> {
+    let cursor = format!("{user_id}~{owner}~{query}");
     (cursor.len() <= crate::protocol::MAX_CURSOR_BYTES).then_some(cursor)
 }
 
-/// The user and the query a cursor stands for, or `None` for anything this add-on did not make: Banana hands a cursor
-/// back unchanged, but the page it came through is not trusted. The query is rebuilt through the same host and path check as
-/// a `next_href`, so no cursor can point the request anywhere but this user's tracks on SoundCloud's API.
-fn parse_tracks_cursor(cursor: &str) -> Option<(u64, String)> {
-    let (id, query) = cursor.split_once('~')?;
+/// The user, the owner and the query a cursor stands for, or `None` for anything this add-on did not make: Banana hands a
+/// cursor back unchanged, but the page it came through is not trusted. The query is rebuilt through the same host and path
+/// check as a `next_href`, so no cursor can point the request anywhere but this user's tracks on SoundCloud's API. The caller
+/// compares the user and owner with the artist it was asked about.
+fn parse_tracks_cursor(cursor: &str) -> Option<(u64, String, String)> {
+    let (id, rest) = cursor.split_once('~')?;
+    let (owner, query) = rest.split_once('~')?;
+    if !owner
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
     if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1280,7 +1352,7 @@ fn parse_tracks_cursor(cursor: &str) -> Option<(u64, String)> {
     let path = format!("/users/{user_id}/tracks");
     let clean = sanitize_next_href(&format!("{API_BASE}{path}?{query}"), &path)?;
     let query = Url::parse(&clean).ok()?.query()?.to_owned();
-    Some((user_id, query))
+    Some((user_id, owner.to_owned(), query))
 }
 
 fn encode_component(value: &str) -> String {
@@ -2149,6 +2221,16 @@ mod tests {
         {"id":304,"title":"Oldest","duration":170000,"user":{"username":"BigArtist"},"permalink_url":"https://soundcloud.com/bigartist/oldest"}
     ],"next_href":null}"#;
 
+    /// An empty page of SoundCloud's whose `next_href` starts the one after at `offset`.
+    fn empty_page(offset: &str) -> &'static str {
+        Box::leak(
+            format!(
+                r#"{{"collection":[],"next_href":"https://api-v2.soundcloud.com/users/99/tracks?offset={offset}&limit=20&linked_partitioning=1"}}"#
+            )
+            .into_boxed_str(),
+        )
+    }
+
     /// A page of SoundCloud's with `count` public tracks and a `next_href` that says where the one after starts.
     fn full_tracks_page(count: usize, offset: &str) -> &'static str {
         let items: Vec<String> = (0..count)
@@ -2179,13 +2261,18 @@ mod tests {
             Reply::Ok(200, None, TRACKS_LAST_PAGE),
         ]);
         let mut cloud = SoundCloud::new(http);
-        let (tracks, next) = cloud
+        let ArtistTracksPage {
+            tracks,
+            next,
+            incomplete,
+        } = cloud
             .artist_tracks("https://soundcloud.com/bigartist", None)
             .unwrap();
         // A track with no public page is left out, and the order SoundCloud gave (newest first) is kept.
         let titles: Vec<&str> = tracks.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, ["Newest", "Older", "Oldest"]);
         assert_eq!(next, None, "no next_href is the end of the list");
+        assert!(!incomplete);
 
         let seen = cloud.http.seen();
         assert_eq!(seen.len(), 6, "{seen:?}");
@@ -2222,26 +2309,39 @@ mod tests {
             Reply::Ok(200, None, TRACKS_LAST_PAGE),
         ]);
         let mut cloud = SoundCloud::new(http);
-        let (tracks, next) = cloud
+        let ArtistTracksPage {
+            tracks,
+            next,
+            incomplete,
+        } = cloud
             .artist_tracks("https://soundcloud.com/bigartist", None)
             .unwrap();
         // Two requests of 20 are 40, which is more than a page and fewer than a frame holds.
         assert_eq!(tracks.len(), 40);
         assert!(tracks.len() <= crate::protocol::MAX_TRACKS);
         let cursor = next.expect("another page follows");
-        assert_eq!(cursor, "99~offset=b&limit=20&linked_partitioning=1");
+        assert_eq!(
+            cursor,
+            "99~bigartist~offset=b&limit=20&linked_partitioning=1"
+        );
+        assert!(!incomplete);
         assert_eq!(
             cloud.http.seen().len(),
             5,
             "the page stopped once it was full"
         );
 
-        let (tracks, next) = cloud
+        let ArtistTracksPage {
+            tracks,
+            next,
+            incomplete,
+        } = cloud
             .artist_tracks("https://soundcloud.com/bigartist", Some(&cursor))
             .unwrap();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].title, "Oldest");
         assert_eq!(next, None);
+        assert!(!incomplete);
         let seen = cloud.http.seen();
         assert_eq!(
             seen.len(),
@@ -2259,15 +2359,22 @@ mod tests {
     #[test]
     fn artist_tracks_that_take_too_many_requests_give_a_cursor_so_the_next_page_carries_on() {
         let mut replies = vec![Reply::Ok(200, None, HOME), Reply::Ok(200, None, APP_JS)];
-        replies.extend((0..MAX_TRACKS_REQUESTS).map(|_| Reply::Ok(200, None, TRACKS_EMPTY_PAGE)));
+        replies.extend(
+            (1..=MAX_TRACKS_REQUESTS).map(|n| Reply::Ok(200, None, empty_page(&format!("p{n}")))),
+        );
         let mut cloud = SoundCloud::new(FakeHttp::new(replies));
-        let (tracks, next) = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
+        let ArtistTracksPage {
+            tracks,
+            next,
+            incomplete,
+        } = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
         assert!(tracks.is_empty());
         assert_eq!(
             next.as_deref(),
-            Some("99~offset=2022-06-01T00%3A00%3A00.000Z&limit=20&linked_partitioning=1"),
+            Some("99~~offset=p10&limit=20&linked_partitioning=1"),
             "an empty page with more after it is not the end"
         );
+        assert!(!incomplete);
         let seen = cloud.http.seen();
         assert!(!seen.iter().any(|url| url.contains("/resolve")), "{seen:?}");
         assert_eq!(seen.len(), 2 + MAX_TRACKS_REQUESTS, "{seen:?}");
@@ -2281,13 +2388,18 @@ mod tests {
             Reply::Ok(200, None, TRACKS_SHORT_PAGE),
             Reply::Network,
         ]));
-        let (tracks, next) = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
+        let ArtistTracksPage {
+            tracks,
+            next,
+            incomplete,
+        } = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
         assert_eq!(tracks.len(), 2);
         assert_eq!(
             next.as_deref(),
-            Some("99~offset=2023-01-05T10%3A00%3A00.000Z&limit=20&linked_partitioning=1"),
+            Some("99~~offset=2023-01-05T10%3A00%3A00.000Z&limit=20&linked_partitioning=1"),
             "the next page starts again from the request that failed"
         );
+        assert!(!incomplete);
     }
 
     #[test]
@@ -2295,11 +2407,13 @@ mod tests {
         for cursor in [
             "",
             "offset=1",
-            "abc~offset=1",
-            "~offset=1",
-            "99~",
-            "99999999999999999999999~offset=1",
-            "-1~offset=1",
+            "99~offset=1",
+            "abc~bigartist~offset=1",
+            "~bigartist~offset=1",
+            "99~bigartist~",
+            "99~big artist~offset=1",
+            "99999999999999999999999~bigartist~offset=1",
+            "-1~bigartist~offset=1",
         ] {
             let mut cloud = SoundCloud::new(FakeHttp::new(Vec::new()));
             let failure = cloud
@@ -2315,11 +2429,11 @@ mod tests {
         // and any client id are the add-on's own.
         for (cursor, expected) in [
             (
-                "99~offset=5&client_id=stolen",
+                "99~~offset=5&client_id=stolen",
                 format!("/users/99/tracks?offset=5&client_id={OLD_ID}"),
             ),
             (
-                "99~@evil.test/x?offset=5",
+                "99~~@evil.test/x?offset=5",
                 format!("/users/99/tracks?%40evil.test%2Fx%3Foffset=5&client_id={OLD_ID}"),
             ),
         ] {
@@ -2329,7 +2443,7 @@ mod tests {
                 Reply::Ok(200, None, r#"{"collection":[]}"#),
             ]);
             let mut cloud = SoundCloud::new(http);
-            let parsed = cloud.artist_tracks("soundcloud:users:1", Some(cursor));
+            let parsed = cloud.artist_tracks("soundcloud:users:99", Some(cursor));
             assert!(parsed.is_ok(), "{cursor:?}");
             let seen = cloud.http.seen();
             let asked = seen.last().unwrap();
@@ -2340,6 +2454,111 @@ mod tests {
                 "{asked}"
             );
         }
+    }
+
+    #[test]
+    fn a_cursor_only_carries_on_the_artist_it_was_made_for() {
+        // Made for the permalink bigartist, whatever id it holds.
+        let cursor = "99~bigartist~offset=5&limit=20&linked_partitioning=1";
+        for target in [
+            "https://soundcloud.com/another",
+            "https://soundcloud.com/bigartist2",
+            "soundcloud:users:98",
+        ] {
+            let mut cloud = SoundCloud::new(FakeHttp::new(Vec::new()));
+            let failure = cloud.artist_tracks(target, Some(cursor)).unwrap_err();
+            assert_eq!(failure.code, ErrorCode::Unsupported, "{target}");
+            assert!(cloud.http.seen().is_empty(), "{target} reached the network");
+        }
+        // The same artist, by link in any case or by id, carries on without a lookup.
+        for target in ["https://soundcloud.com/BigArtist", "soundcloud:users:99"] {
+            let http = FakeHttp::new(vec![
+                Reply::Ok(200, None, HOME),
+                Reply::Ok(200, None, APP_JS),
+                Reply::Ok(200, None, TRACKS_LAST_PAGE),
+            ]);
+            let mut cloud = SoundCloud::new(http);
+            let page = cloud.artist_tracks(target, Some(cursor));
+            // An id has no owner to compare, so a cursor made for a link carries on for that id only when the id matches.
+            assert!(page.is_ok(), "{target}");
+            assert!(
+                !cloud.http.seen().iter().any(|url| url.contains("/resolve")),
+                "{target}"
+            );
+        }
+        // A cursor made for an id is for that id's links too: it names no owner, so a link cannot take it over.
+        let mut cloud = SoundCloud::new(FakeHttp::new(Vec::new()));
+        let failure = cloud
+            .artist_tracks("https://soundcloud.com/bigartist", Some("99~~offset=5"))
+            .unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn a_pointer_that_leads_back_or_cannot_be_followed_cuts_the_list_short_and_says_so() {
+        // A next_href that repeats the request just made would fetch the same page for ever.
+        let repeat = r#"{"collection":[
+            {"id":301,"title":"Newest","duration":150000,"user":{"username":"BigArtist"},"permalink_url":"https://soundcloud.com/bigartist/newest"}
+        ],"next_href":"https://api-v2.soundcloud.com/users/99/tracks?limit=20&linked_partitioning=1"}"#;
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, repeat),
+        ]));
+        let page = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
+        assert_eq!(page.tracks.len(), 1);
+        assert_eq!(page.next, None);
+        assert!(
+            page.incomplete,
+            "the list goes on, so the end is not claimed"
+        );
+        assert_eq!(
+            cloud.http.seen().len(),
+            3,
+            "the repeated pointer was not followed"
+        );
+
+        // A pointer to another host or another path is not the end either.
+        for body in [
+            r#"{"collection":[],"next_href":"https://evil.test/users/99/tracks?offset=5"}"#,
+            r#"{"collection":[],"next_href":"https://api-v2.soundcloud.com/users/1/tracks?offset=5"}"#,
+        ] {
+            let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+                Reply::Ok(200, None, HOME),
+                Reply::Ok(200, None, APP_JS),
+                Reply::Ok(200, None, body),
+            ]));
+            let page = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
+            assert_eq!(page.next, None);
+            assert!(page.incomplete, "{body}");
+        }
+
+        // A full page whose next pointer is too long to hand back as a cursor is cut short, not ended.
+        let long = "x".repeat(crate::protocol::MAX_CURSOR_BYTES);
+        let items: Vec<String> = (0..TRACKS_PAGE)
+            .map(|n| {
+                format!(
+                    r#"{{"id":{id},"title":"Track {n}","duration":100000,"user":{{"username":"BigArtist"}},"permalink_url":"https://soundcloud.com/bigartist/track-{n}"}}"#,
+                    id = 1000 + n
+                )
+            })
+            .collect();
+        let body: &'static str = Box::leak(
+            format!(
+                r#"{{"collection":[{}],"next_href":"https://api-v2.soundcloud.com/users/99/tracks?offset={long}"}}"#,
+                items.join(",")
+            )
+            .into_boxed_str(),
+        );
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, body),
+        ]));
+        let page = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
+        assert_eq!(page.tracks.len(), TRACKS_PAGE);
+        assert_eq!(page.next, None);
+        assert!(page.incomplete);
     }
 
     #[test]

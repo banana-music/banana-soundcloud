@@ -254,6 +254,10 @@ pub enum AddonMessage {
         tracks: Vec<Track>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<String>,
+        /// True when the list goes on past what this add-on could reach, so the page does not take a missing `next` for the
+        /// end. Left out when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        incomplete: bool,
     },
     /// Account state. `signInWindow: true` is sent only when the host hello had it, and only with `signedIn: false`.
     Account {
@@ -790,6 +794,7 @@ mod tests {
             id: 13,
             tracks: Vec::new(),
             next: Some("99~offset=1".into()),
+            incomplete: false,
         };
         let frame = encode_frame(&page).unwrap();
         assert_eq!(
@@ -801,12 +806,25 @@ mod tests {
             id: 14,
             tracks: Vec::new(),
             next: None,
+            incomplete: false,
         };
         let frame = encode_frame(&last).unwrap();
         assert_eq!(
             std::str::from_utf8(&frame[4..]).unwrap(),
             r#"{"type":"artistTracks","id":14,"tracks":[]}"#
         );
+        let cut = AddonMessage::ArtistTracks {
+            id: 15,
+            tracks: Vec::new(),
+            next: None,
+            incomplete: true,
+        };
+        let frame = encode_frame(&cut).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&frame[4..]).unwrap(),
+            r#"{"type":"artistTracks","id":15,"tracks":[],"incomplete":true}"#
+        );
+        assert_eq!(decode_addon(&frame[4..]).unwrap(), cut);
         for bad in [
             r#"{"type":"artistTracks","id":13,"tracks":[],"next":""}"#,
             r#"{"type":"artistTracks","id":13,"tracks":[],"next":"a b"}"#,
