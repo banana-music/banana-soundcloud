@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};
+use zeroize::Zeroizing;
 
 pub const PROTOCOL: u32 = 1;
 /// The largest frame the host sends to the add-on.
@@ -22,7 +23,46 @@ pub const MAX_QUERY_BYTES: usize = 120;
 /// A pasted URL or browse reference, in bytes.
 pub const MAX_URL_BYTES: usize = 500;
 /// The capabilities this add-on declares, in the order the hello frame lists them.
-pub const CAPABILITIES: [&str; 3] = ["search", "resolve", "browse"];
+pub const CAPABILITIES: [&str; 4] = ["search", "resolve", "browse", "account"];
+/// The most account token bytes the add-on will accept.
+pub const MAX_ACCOUNT_TOKEN_BYTES: usize = 4096;
+
+/// A SoundCloud web session token from the host. Zeroized when dropped and never shown in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountToken(Zeroizing<String>);
+
+impl AccountToken {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for AccountToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccountToken(<redacted>)")
+    }
+}
+
+impl<'de> Deserialize<'de> for AccountToken {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::new(value))
+    }
+}
+
+/// Whether `token` is acceptable: 1 to [`MAX_ACCOUNT_TOKEN_BYTES`] printable ASCII bytes, no spaces.
+pub fn is_account_token(token: &str) -> bool {
+    (1..=MAX_ACCOUNT_TOKEN_BYTES).contains(&token.len())
+        && token.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// Banana to the add-on.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -36,10 +76,23 @@ pub enum HostMessage {
     Hello {
         protocol: u32,
         banana: String,
+        /// True when this host can open its SoundCloud sign-in window and send `accountToken`. Omitted when false.
+        #[serde(default)]
+        sign_in_window: bool,
     },
     Search {
         id: u32,
         query: String,
+    },
+    /// The web session token Banana captured in its sign-in window. Answered with an `account` frame.
+    AccountToken {
+        id: u32,
+        token: AccountToken,
+    },
+    /// Account state question, sign-in request or sign-out. Answered with an `account` frame.
+    Account {
+        id: u32,
+        action: AccountAction,
     },
     Resolve {
         id: u32,
@@ -56,6 +109,15 @@ pub enum HostMessage {
         target: String,
     },
     Shutdown,
+}
+
+/// What the host asks about the account. `signIn` asks the add-on to start the window flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountAction {
+    Status,
+    SignIn,
+    SignOut,
 }
 
 /// One track in a `results` answer. A SoundCloud track always carries its canonical public `permalink`.
@@ -175,6 +237,15 @@ pub enum AddonMessage {
         collection: Collection,
         tracks: Vec<Track>,
     },
+    /// Account state. `signInWindow: true` is sent only when the host hello had it, and only with `signedIn: false`.
+    Account {
+        id: u32,
+        signed_in: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        sign_in_window: bool,
+    },
     Error {
         id: u32,
         code: ErrorCode,
@@ -216,6 +287,15 @@ impl AddonMessage {
                 ..
             } => tracks.len() <= MAX_TRACKS && collections.len() <= MAX_COLLECTIONS,
             Self::Collection { tracks, .. } => tracks.len() <= MAX_TRACKS,
+            Self::Account {
+                signed_in,
+                display,
+                sign_in_window,
+                ..
+            } => {
+                display.as_ref().is_none_or(|d| d.chars().count() <= 60)
+                    && !(*sign_in_window && *signed_in)
+            }
             Self::Error { .. } => true,
         }
     }
@@ -238,7 +318,19 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         serde_json::from_slice(body).map_err(|_| FrameError::Malformed)?;
     let object = value.as_object().ok_or(FrameError::Malformed)?;
     let expected: &[&str] = match object.get("type").and_then(serde_json::Value::as_str) {
-        Some("hello") => &["type", "protocol", "banana"],
+        Some("hello") => {
+            let has_feature = object.contains_key("signInWindow");
+            if object.len() != if has_feature { 4 } else { 3 }
+                || !object
+                    .keys()
+                    .all(|k| ["type", "protocol", "banana", "signInWindow"].contains(&k.as_str()))
+            {
+                return Err(FrameError::Malformed);
+            }
+            return serde_json::from_value(value).map_err(|_| FrameError::Malformed);
+        }
+        Some("accountToken") => &["type", "id", "token"],
+        Some("account") => &["type", "id", "action"],
         Some("search") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
         Some("artist") => &["type", "id", "ref"],
@@ -353,9 +445,27 @@ mod tests {
             decode_host(&got).unwrap(),
             HostMessage::Hello {
                 protocol: 1,
-                banana: "0.1.0".into()
+                banana: "0.1.0".into(),
+                sign_in_window: false
             }
         );
+        // The optional host capability is read when present and refused in any other shape.
+        let offer = br#"{"type":"hello","protocol":1,"banana":"0.2.0","signInWindow":true}"#;
+        assert_eq!(
+            decode_host(offer).unwrap(),
+            HostMessage::Hello {
+                protocol: 1,
+                banana: "0.2.0".into(),
+                sign_in_window: true
+            }
+        );
+        for bad in [
+            br#"{"type":"hello","protocol":1,"banana":"0.2.0","signInWindow":"yes"}"#.as_slice(),
+            br#"{"type":"hello","protocol":1,"banana":"0.2.0","signInWindow":true,"extra":1}"#,
+            br#"{"type":"hello","protocol":1,"banana":"0.2.0","feature":true}"#,
+        ] {
+            assert_eq!(decode_host(bad), Err(FrameError::Malformed));
+        }
         assert_eq!(reader.next_frame().unwrap(), None);
         // One read at a time returns the same body, so short reads cannot lose bytes.
         let mut short = FrameReader::new(Chunked(&frame, 1), MAX_TO_ADDON);
@@ -414,7 +524,7 @@ mod tests {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             name: Some("SoundCloud (unofficial)".into()),
         };
-        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse"],"name":"SoundCloud (unofficial)"}"#;
+        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","account"],"name":"SoundCloud (unofficial)"}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
         assert_eq!(decode_addon(expected_body.as_bytes()).unwrap(), message);
         // Name is optional.
@@ -531,7 +641,8 @@ mod tests {
             r#"{"type":"search","id":1,"query":"a","limit":5}"#,
             r#"{"type":"resolve","id":1,"url":"https://soundcloud.com/a/b","extra":null}"#,
             r#"{"type":"shutdown","id":1}"#,
-            r#"{"type":"account","id":1,"action":"status"}"#,
+            r#"{"type":"account","id":1,"action":"refresh"}"#,
+            r#"{"type":"account","id":1,"action":"status","extra":1}"#,
             r#"{"type":"play","id":1}"#,
             r#"{"type":"unknown"}"#,
             r#"{}"#,
@@ -551,7 +662,7 @@ mod tests {
             r#"{"type":"results","id":1,"tracks":[{"id":"a","title":"t","artist":"a","permalink":"https://soundcloud.com/a/b","extra":1}]}"#,
             r#"{"type":"results","id":1,"tracks":[{"id":"a","title":"t","permalink":"https://soundcloud.com/a/b"}]}"#,
             r#"{"type":"error","id":1,"code":"teapot"}"#,
-            r#"{"type":"account","id":1,"signedIn":false}"#,
+            r#"{"type":"account","id":1,"signedIn":true,"signInWindow":true}"#,
             r#"{"type":"hello","protocol":2,"capabilities":["search"]}"#,
             r#"{"type":"hello","protocol":1,"capabilities":["play"]}"#,
         ] {

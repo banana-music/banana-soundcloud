@@ -39,7 +39,7 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
     assert_eq!(value["schema"], 1);
     assert_eq!(value["id"], "soundcloud-web");
     assert_eq!(value["name"], "SoundCloud (unofficial)");
-    assert_eq!(value["version"], "0.1.2");
+    assert_eq!(value["version"], "0.2.0");
     assert_eq!(value["kind"], "provider");
     assert_eq!(
         value["description"],
@@ -59,7 +59,7 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
     assert_eq!(provider["executable"], "bin/banana-soundcloud.exe");
     assert_eq!(
         provider["capabilities"],
-        serde_json::json!(["search", "resolve", "browse"])
+        serde_json::json!(["search", "resolve", "browse", "account"])
     );
 }
 
