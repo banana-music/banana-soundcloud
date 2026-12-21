@@ -5,7 +5,9 @@ use banana_soundcloud::protocol::{
     AccountAction, AccountToken, AddonMessage, CAPABILITIES, ErrorCode, FrameError, FrameReader,
     HostMessage, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
 };
-use banana_soundcloud::soundcloud::{Failure, RealHttp, SoundCloud, verify_web_session};
+use banana_soundcloud::soundcloud::{
+    CatalogSearch, Failure, RealHttp, SoundCloud, verify_web_session,
+};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
@@ -59,7 +61,9 @@ fn run() -> Result<(), String> {
     send(&mut *writer.lock().expect("stdout writer"), &hello)?;
 
     let cloud = SoundCloud::new(RealHttp::default());
-    let mut search_cloud = cloud.share();
+    let search_cloud = cloud.share();
+    let catalog =
+        CatalogSearch::new(&cloud).map_err(|error| format!("start catalog worker: {error}"))?;
     let search_writer = Arc::clone(&writer);
     // Banana matches replies by id, so browse and account replies can pass a running search.
     // Keep the search backlog bounded even if the caller does not enforce its own limit.
@@ -71,8 +75,8 @@ fn run() -> Result<(), String> {
             // search received immediately after hello within Banana's answer timeout.
             let _ = search_cloud.warm_client_id(Duration::from_secs(2));
             for (id, query) in pending {
-                let answer = match search_cloud.search(&query) {
-                    Ok(tracks) => AddonMessage::Results { id, tracks },
+                let answer = match catalog.search(&search_cloud, id, &query) {
+                    Ok(results) => results,
                     Err(failure) => failure.into_message(id),
                 };
                 if send(&mut *search_writer.lock().expect("stdout writer"), &answer).is_err() {
@@ -185,7 +189,12 @@ fn serve_general(
                 unreachable!("the frame reader handles these messages")
             }
             HostMessage::Resolve { id, url } => match cloud.resolve(&url) {
-                Ok(tracks) => AddonMessage::Results { id, tracks },
+                Ok(tracks) => AddonMessage::Results {
+                    id,
+                    tracks,
+                    artists: vec![],
+                    collections: vec![],
+                },
                 Err(failure) => failure.into_message(id),
             },
             HostMessage::Artist { id, target } => match cloud.artist(&target) {

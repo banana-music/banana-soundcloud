@@ -22,8 +22,10 @@ pub const MAX_COLLECTIONS: usize = 50;
 pub const MAX_QUERY_BYTES: usize = 120;
 /// A pasted URL or browse reference, in bytes.
 pub const MAX_URL_BYTES: usize = 500;
+/// The limit for each optional list in a search answer.
+pub const MAX_CATALOG_RESULTS: usize = 10;
 /// The capabilities this add-on declares, in the order the hello frame lists them.
-pub const CAPABILITIES: [&str; 4] = ["search", "resolve", "browse", "account"];
+pub const CAPABILITIES: [&str; 5] = ["search", "catalogSearch", "resolve", "browse", "account"];
 /// The most account token bytes the add-on will accept.
 pub const MAX_ACCOUNT_TOKEN_BYTES: usize = 4096;
 
@@ -225,6 +227,10 @@ pub enum AddonMessage {
     Results {
         id: u32,
         tracks: Vec<Track>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artists: Vec<Artist>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        collections: Vec<CollectionSummary>,
     },
     Artist {
         id: u32,
@@ -280,7 +286,16 @@ impl AddonMessage {
                         .all(|c| CAPABILITIES.contains(&c.as_str()))
                     && name.as_ref().is_none_or(|n| n.chars().count() <= 60)
             }
-            Self::Results { tracks, .. } => tracks.len() <= MAX_TRACKS,
+            Self::Results {
+                tracks,
+                artists,
+                collections,
+                ..
+            } => {
+                tracks.len() <= MAX_TRACKS
+                    && artists.len() <= MAX_CATALOG_RESULTS
+                    && collections.len() <= MAX_CATALOG_RESULTS
+            }
             Self::Artist {
                 tracks,
                 collections,
@@ -524,7 +539,7 @@ mod tests {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             name: Some("SoundCloud (unofficial)".into()),
         };
-        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","account"],"name":"SoundCloud (unofficial)"}"#;
+        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","catalogSearch","resolve","browse","account"],"name":"SoundCloud (unofficial)"}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
         assert_eq!(decode_addon(expected_body.as_bytes()).unwrap(), message);
         // Name is optional.
@@ -553,6 +568,8 @@ mod tests {
         let message = AddonMessage::Results {
             id: 5,
             tracks: vec![track.clone()],
+            artists: vec![],
+            collections: vec![],
         };
         let expected_body = r#"{"type":"results","id":5,"tracks":[{"id":"soundcloud:tracks:123","title":"Night Drive","artist":"Uploader","album":"Optional","durationMs":215000,"permalink":"https://soundcloud.com/uploader/night-drive","artworkUrl":"https://i1.sndcdn.com/artworks-abc-large.jpg"}]}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
@@ -566,6 +583,8 @@ mod tests {
                 artwork_url: None,
                 ..track
             }],
+            artists: vec![],
+            collections: vec![],
         };
         let body = serde_json::to_string(&slim).unwrap();
         assert_eq!(
@@ -577,7 +596,9 @@ mod tests {
         assert!(
             encode_frame(&AddonMessage::Results {
                 id: 1,
-                tracks: fifty
+                tracks: fifty,
+                artists: vec![],
+                collections: vec![],
             })
             .is_ok()
         );
@@ -586,7 +607,9 @@ mod tests {
         assert_eq!(
             encode_frame(&AddonMessage::Results {
                 id: 1,
-                tracks: over
+                tracks: over,
+                artists: vec![],
+                collections: vec![],
             }),
             Err(FrameError::Malformed)
         );
