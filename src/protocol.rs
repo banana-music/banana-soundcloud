@@ -86,6 +86,10 @@ pub enum HostMessage {
         id: u32,
         query: String,
     },
+    CatalogSearch {
+        id: u32,
+        query: String,
+    },
     /// The web session token Banana captured in its sign-in window. Answered with an `account` frame.
     AccountToken {
         id: u32,
@@ -227,9 +231,10 @@ pub enum AddonMessage {
     Results {
         id: u32,
         tracks: Vec<Track>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    },
+    Catalog {
+        id: u32,
         artists: Vec<Artist>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         collections: Vec<CollectionSummary>,
     },
     Artist {
@@ -286,16 +291,12 @@ impl AddonMessage {
                         .all(|c| CAPABILITIES.contains(&c.as_str()))
                     && name.as_ref().is_none_or(|n| n.chars().count() <= 60)
             }
-            Self::Results {
-                tracks,
+            Self::Results { tracks, .. } => tracks.len() <= MAX_TRACKS,
+            Self::Catalog {
                 artists,
                 collections,
                 ..
-            } => {
-                tracks.len() <= MAX_TRACKS
-                    && artists.len() <= MAX_CATALOG_RESULTS
-                    && collections.len() <= MAX_CATALOG_RESULTS
-            }
+            } => artists.len() <= MAX_CATALOG_RESULTS && collections.len() <= MAX_CATALOG_RESULTS,
             Self::Artist {
                 tracks,
                 collections,
@@ -346,7 +347,7 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         }
         Some("accountToken") => &["type", "id", "token"],
         Some("account") => &["type", "id", "action"],
-        Some("search") => &["type", "id", "query"],
+        Some("search" | "catalogSearch") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
         Some("artist") => &["type", "id", "ref"],
         Some("collection") => &["type", "id", "ref"],
@@ -555,6 +556,27 @@ mod tests {
     }
 
     #[test]
+    fn catalog_uses_a_separate_request_and_both_reply_lists_are_required() {
+        assert_eq!(
+            decode_host(br#"{"type":"catalogSearch","id":8,"query":"inoqx"}"#).unwrap(),
+            HostMessage::CatalogSearch {
+                id: 8,
+                query: "inoqx".into()
+            }
+        );
+        let body = r#"{"type":"catalog","id":8,"artists":[],"collections":[]}"#;
+        let message = AddonMessage::Catalog {
+            id: 8,
+            artists: vec![],
+            collections: vec![],
+        };
+        assert_eq!(encode_frame(&message).unwrap(), framed(body));
+        assert_eq!(decode_addon(body.as_bytes()).unwrap(), message);
+        assert!(decode_addon(br#"{"type":"catalog","id":8,"artists":[]}"#).is_err());
+        assert!(decode_addon(br#"{"type":"results","id":7,"tracks":[],"artists":[]}"#).is_err());
+    }
+
+    #[test]
     fn results_golden_frame_carries_the_documented_track_fields() {
         let track = Track {
             id: "soundcloud:tracks:123".into(),
@@ -568,8 +590,6 @@ mod tests {
         let message = AddonMessage::Results {
             id: 5,
             tracks: vec![track.clone()],
-            artists: vec![],
-            collections: vec![],
         };
         let expected_body = r#"{"type":"results","id":5,"tracks":[{"id":"soundcloud:tracks:123","title":"Night Drive","artist":"Uploader","album":"Optional","durationMs":215000,"permalink":"https://soundcloud.com/uploader/night-drive","artworkUrl":"https://i1.sndcdn.com/artworks-abc-large.jpg"}]}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
@@ -583,8 +603,6 @@ mod tests {
                 artwork_url: None,
                 ..track
             }],
-            artists: vec![],
-            collections: vec![],
         };
         let body = serde_json::to_string(&slim).unwrap();
         assert_eq!(
@@ -597,8 +615,6 @@ mod tests {
             encode_frame(&AddonMessage::Results {
                 id: 1,
                 tracks: fifty,
-                artists: vec![],
-                collections: vec![],
             })
             .is_ok()
         );
@@ -608,8 +624,6 @@ mod tests {
             encode_frame(&AddonMessage::Results {
                 id: 1,
                 tracks: over,
-                artists: vec![],
-                collections: vec![],
             }),
             Err(FrameError::Malformed)
         );

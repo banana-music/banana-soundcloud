@@ -213,8 +213,11 @@ impl<H: Http> SoundCloud<H> {
 
     /// Searches tracks for a 1 to 120 byte query. Tracks missing a title, uploader or canonical permalink are dropped.
     pub fn search(&mut self, query: &str) -> Result<Vec<Track>, Failure> {
-        let query = encode_search_query(query)?;
-        self.search_tracks(&query, Instant::now() + self.budget)
+        self.search_until(query, Instant::now() + self.budget)
+    }
+
+    pub fn search_until(&self, query: &str, deadline: Instant) -> Result<Vec<Track>, Failure> {
+        self.search_tracks(&encode_search_query(query)?, deadline)
     }
 
     fn search_tracks(&self, query: &str, deadline: Instant) -> Result<Vec<Track>, Failure> {
@@ -592,14 +595,12 @@ fn encode_search_query(query: &str) -> Result<String, Failure> {
     Ok(encode_component(query))
 }
 
-// The host allows one reply per search ID. Give the optional results a short
-// window after tracks finish, so a slow endpoint can't hold them until timeout.
-const CATALOG_GRACE: Duration = Duration::from_millis(500);
+const CATALOG_BUDGET: Duration = Duration::from_secs(2);
 
 struct CatalogJob {
     query: String,
     deadline: Instant,
-    reply: mpsc::Sender<CatalogReply>,
+    reply: mpsc::Sender<(Instant, Result<CatalogReply, Failure>)>,
 }
 
 enum CatalogReply {
@@ -622,16 +623,13 @@ impl CatalogSearch {
                 .name(format!("soundcloud-search-{endpoint}"))
                 .spawn(move || {
                     for job in jobs {
-                        if Instant::now() >= job.deadline {
-                            continue;
-                        }
-                        let reply = cloud
+                        let result = cloud
                             .search_body(endpoint, &job.query, MAX_CATALOG_RESULTS, job.deadline)
-                            .ok()
-                            .and_then(|body| parse_catalog(endpoint, &body));
-                        if let Some(reply) = reply {
-                            let _ = job.reply.send(reply);
-                        }
+                            .and_then(|body| {
+                                parse_catalog(endpoint, &body)
+                                    .ok_or_else(|| Failure::code(ErrorCode::Failed))
+                            });
+                        let _ = job.reply.send((Instant::now(), result));
                     }
                 })?;
             workers.push(send);
@@ -644,33 +642,66 @@ impl CatalogSearch {
         cloud: &SoundCloud<H>,
         id: u32,
         query: &str,
+        deadline: Instant,
     ) -> Result<AddonMessage, Failure> {
         let query = encode_search_query(query)?;
-        let deadline = Instant::now() + cloud.budget;
+        if Instant::now() >= deadline {
+            return Err(Failure::code(ErrorCode::Failed));
+        }
+        cloud.client_id(deadline)?;
+        let cutoff = deadline.min(Instant::now() + CATALOG_BUDGET);
+        // Let the track worker claim a pooled connection before catalog calls compete for it.
+        let head_start = Duration::from_millis(50);
+        thread::sleep(head_start.min(cutoff.saturating_duration_since(Instant::now())));
         let (reply, results) = mpsc::channel();
         for worker in &self.workers {
-            let _ = worker.try_send(CatalogJob {
-                query: query.clone(),
-                deadline,
-                reply: reply.clone(),
-            });
+            if worker
+                .try_send(CatalogJob {
+                    query: query.clone(),
+                    deadline: cutoff,
+                    reply: reply.clone(),
+                })
+                .is_err()
+            {
+                let _ = reply.send((Instant::now(), Err(Failure::code(ErrorCode::Failed))));
+            }
         }
         drop(reply);
 
-        let tracks = cloud.search_tracks(&query, deadline)?;
-        let cutoff = deadline.min(Instant::now() + CATALOG_GRACE);
         let mut artists = Vec::new();
         let mut albums = Vec::new();
         let mut playlists = Vec::new();
-        while let Ok(result) =
+        let mut completed = 0;
+        let mut failed = 0;
+        let mut first_failure = None;
+        while let Ok((finished, result)) =
             results.recv_timeout(cutoff.saturating_duration_since(Instant::now()))
         {
+            if finished > cutoff {
+                continue;
+            }
+            completed += 1;
             match result {
-                CatalogReply::Artists(items) => artists = items,
-                CatalogReply::Albums(items) => albums = items,
-                CatalogReply::Playlists(items) => playlists = items,
+                Ok(items) => match items {
+                    CatalogReply::Artists(items) => artists = items,
+                    CatalogReply::Albums(items) => albums = items,
+                    CatalogReply::Playlists(items) => playlists = items,
+                },
+                Err(failure) => {
+                    failed += 1;
+                    first_failure.get_or_insert(failure);
+                }
             }
         }
+        if failed == self.workers.len()
+            && let Some(failure) = first_failure
+        {
+            return Err(failure);
+        }
+        if completed == 0 {
+            return Err(Failure::code(ErrorCode::Failed));
+        }
+
         // Share the ten slots between albums and playlists while keeping each endpoint's order.
         let mut albums = albums.into_iter();
         let mut playlists = playlists.into_iter();
@@ -680,9 +711,8 @@ impl CatalogSearch {
             .flatten()
             .take(MAX_CATALOG_RESULTS)
             .collect();
-        Ok(AddonMessage::Results {
+        Ok(AddonMessage::Catalog {
             id,
-            tracks,
             artists,
             collections,
         })
@@ -1502,7 +1532,7 @@ mod tests {
 
     #[derive(Clone)]
     struct CatalogHttp {
-        albums_fail: bool,
+        failures: usize,
     }
 
     impl Http for CatalogHttp {
@@ -1517,6 +1547,18 @@ mod tests {
             let query: HashMap<_, _> = parsed.query_pairs().collect();
             assert_eq!(query["q"], "white space");
             assert_eq!(query["offset"], "0");
+            for (index, endpoint) in [
+                "/search/albums",
+                "/search/users",
+                "/search/playlists_without_albums",
+            ]
+            .iter()
+            .enumerate()
+            {
+                if index < self.failures && parsed.path() == *endpoint {
+                    return Err(HttpError::Network);
+                }
+            }
             let body = match parsed.path() {
                 "/search/tracks" => {
                     assert_eq!(query["limit"], "50");
@@ -1533,7 +1575,6 @@ mod tests {
                     })).collect();
                     serde_json::to_vec(&serde_json::json!({"collection": items})).unwrap()
                 }
-                "/search/albums" if self.albums_fail => return Err(HttpError::Network),
                 "/search/albums" | "/search/playlists_without_albums" => {
                     assert_eq!(query["limit"], "10");
                     let album = parsed.path().ends_with("/albums");
@@ -1557,21 +1598,26 @@ mod tests {
         }
     }
 
-    fn catalog_reply(albums_fail: bool) -> Value {
-        let cloud = SoundCloud::new(CatalogHttp { albums_fail });
+    fn catalog_reply(failures: usize) -> Result<Value, Failure> {
+        let cloud = SoundCloud::new(CatalogHttp { failures });
         *cloud.client_id.lock().unwrap() = Some("a".repeat(32));
         let catalog = CatalogSearch::new(&cloud).unwrap();
-        let answer = catalog.search(&cloud, 7, " white space ").unwrap();
+        let answer = catalog.search(
+            &cloud,
+            7,
+            " white space ",
+            Instant::now() + OPERATION_BUDGET,
+        )?;
         assert!(answer.is_bounded());
-        serde_json::to_value(answer).unwrap()
+        Ok(serde_json::to_value(answer).unwrap())
     }
 
     #[test]
     fn search_sends_bounded_catalog_results_in_the_host_shape() {
-        let reply = catalog_reply(false);
-        assert_eq!(reply["type"], "results");
+        let reply = catalog_reply(0).unwrap();
+        assert_eq!(reply["type"], "catalog");
         assert_eq!(reply["id"], 7);
-        assert!(!reply["tracks"].as_array().unwrap().is_empty());
+        assert!(reply.get("tracks").is_none());
         assert_eq!(reply["artists"].as_array().unwrap().len(), 10);
         assert_eq!(
             reply["artists"][0],
@@ -1600,14 +1646,18 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_catalog_endpoint_keeps_tracks_and_other_catalog_results() {
-        let complete = catalog_reply(false);
-        let partial = catalog_reply(true);
-        assert_eq!(partial["tracks"], complete["tracks"]);
+    fn failed_catalog_endpoints_keep_other_results_and_report_total_failure() {
+        let complete = catalog_reply(0).unwrap();
+        let partial = catalog_reply(1).unwrap();
         assert_eq!(partial["artists"], complete["artists"]);
         let playlists = partial["collections"].as_array().unwrap();
         assert_eq!(playlists.len(), 8);
         assert!(playlists.iter().all(|item| item["kind"] == "playlist"));
+        let two_failures = catalog_reply(2).unwrap();
+        assert_eq!(two_failures["artists"], serde_json::json!([]));
+        assert_eq!(two_failures["collections"], partial["collections"]);
+        let failure = catalog_reply(3).unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Offline);
     }
 
     #[test]

@@ -6,13 +6,13 @@ use banana_soundcloud::protocol::{
     HostMessage, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
 };
 use banana_soundcloud::soundcloud::{
-    CatalogSearch, Failure, RealHttp, SoundCloud, verify_web_session,
+    CatalogSearch, Failure, Http, OPERATION_BUDGET, RealHttp, SoundCloud, verify_web_session,
 };
 use std::io::{self, BufReader, BufWriter, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NAME: &str = "SoundCloud (unofficial)";
 
@@ -58,33 +58,10 @@ fn run() -> Result<(), String> {
             .collect(),
         name: Some(NAME.into()),
     };
-    send(&mut *writer.lock().expect("stdout writer"), &hello)?;
+    send(&writer, &hello)?;
 
     let cloud = SoundCloud::new(RealHttp::default());
-    let search_cloud = cloud.share();
-    let catalog =
-        CatalogSearch::new(&cloud).map_err(|error| format!("start catalog worker: {error}"))?;
-    let search_writer = Arc::clone(&writer);
-    // Banana matches replies by id, so browse and account replies can pass a running search.
-    // Keep the search backlog bounded even if the caller does not enforce its own limit.
-    let (searches, pending) = mpsc::sync_channel::<(u32, String)>(8);
-    thread::Builder::new()
-        .name("soundcloud-search".into())
-        .spawn(move || {
-            // A failed warmup leaves discovery to the next request. Its short budget keeps a
-            // search received immediately after hello within Banana's answer timeout.
-            let _ = search_cloud.warm_client_id(Duration::from_secs(2));
-            for (id, query) in pending {
-                let answer = match catalog.search(&search_cloud, id, &query) {
-                    Ok(results) => results,
-                    Err(failure) => failure.into_message(id),
-                };
-                if send(&mut *search_writer.lock().expect("stdout writer"), &answer).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(|error| format!("start search worker: {error}"))?;
+    let (searches, catalogs) = start_search_workers(&cloud, &writer)?;
     let general_writer = Arc::clone(&writer);
     let (requests, general) = mpsc::sync_channel::<HostMessage>(8);
     thread::Builder::new()
@@ -100,16 +77,10 @@ fn run() -> Result<(), String> {
         match decode_host(&frame).map_err(|_| "malformed host message".to_string())? {
             HostMessage::Shutdown => return Ok(()),
             HostMessage::Hello { .. } => return Err("duplicate hello".into()),
-            HostMessage::Search { id, query } => match searches.try_send((id, query)) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(_)) => {
-                    let answer = Failure::code(ErrorCode::Failed).into_message(id);
-                    send(&mut *writer.lock().expect("stdout writer"), &answer)?;
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    return Err("search worker stopped".into());
-                }
-            },
+            HostMessage::Search { id, query } => dispatch_search(&searches, id, query, &writer)?,
+            HostMessage::CatalogSearch { id, query } => {
+                dispatch_search(&catalogs, id, query, &writer)?
+            }
             other => requests.try_send(other).map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => "browse worker queue is full",
                 mpsc::TrySendError::Disconnected(_) => "browse worker stopped",
@@ -117,6 +88,98 @@ fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+struct SearchRequest {
+    id: u32,
+    query: String,
+    deadline: Instant,
+}
+
+fn start_search_workers<H, W>(
+    cloud: &SoundCloud<H>,
+    writer: &Arc<Mutex<W>>,
+) -> Result<
+    (
+        mpsc::SyncSender<SearchRequest>,
+        mpsc::SyncSender<SearchRequest>,
+    ),
+    String,
+>
+where
+    H: Http + Clone + Send + 'static,
+    W: Write + Send + 'static,
+{
+    let track_cloud = cloud.share();
+    let tracks = start_search_worker("soundcloud-search", 8, writer, move |pending, writer| {
+        // Warm the shared client id before the first track request.
+        let _ = track_cloud.warm_client_id(Duration::from_secs(2));
+        serve_searches(pending, writer, |request| {
+            track_cloud
+                .search_until(&request.query, request.deadline)
+                .map(|tracks| AddonMessage::Results {
+                    id: request.id,
+                    tracks,
+                })
+        });
+    })?;
+    let catalog_cloud = cloud.share();
+    let catalog =
+        CatalogSearch::new(cloud).map_err(|error| format!("start catalog endpoint: {error}"))?;
+    let catalogs = start_search_worker("soundcloud-catalog", 1, writer, move |pending, writer| {
+        serve_searches(pending, writer, |request| {
+            catalog.search(&catalog_cloud, request.id, &request.query, request.deadline)
+        });
+    })?;
+    Ok((tracks, catalogs))
+}
+
+fn start_search_worker<W: Write + Send + 'static>(
+    name: &str,
+    capacity: usize,
+    writer: &Arc<Mutex<W>>,
+    run: impl FnOnce(mpsc::Receiver<SearchRequest>, &Mutex<W>) + Send + 'static,
+) -> Result<mpsc::SyncSender<SearchRequest>, String> {
+    let (requests, pending) = mpsc::sync_channel(capacity);
+    let writer = Arc::clone(writer);
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(move || run(pending, &writer))
+        .map_err(|error| format!("start {name} worker: {error}"))?;
+    Ok(requests)
+}
+
+fn serve_searches(
+    pending: mpsc::Receiver<SearchRequest>,
+    writer: &Mutex<impl Write>,
+    answer: impl Fn(&SearchRequest) -> Result<AddonMessage, Failure>,
+) {
+    for request in pending {
+        let message = answer(&request).unwrap_or_else(|failure| failure.into_message(request.id));
+        if send(writer, &message).is_err() {
+            break;
+        }
+    }
+}
+
+fn dispatch_search(
+    lane: &mpsc::SyncSender<SearchRequest>,
+    id: u32,
+    query: String,
+    writer: &Mutex<impl Write>,
+) -> Result<(), String> {
+    let request = SearchRequest {
+        id,
+        query,
+        deadline: Instant::now() + OPERATION_BUDGET,
+    };
+    match lane.try_send(request) {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Full(_)) => {
+            send(writer, &Failure::code(ErrorCode::Failed).into_message(id))
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => Err("search worker stopped".into()),
+    }
 }
 
 fn serve_general(
@@ -185,16 +248,14 @@ fn serve_general(
                     Err(failure) => failure.into_message(id),
                 }
             }
-            HostMessage::Hello { .. } | HostMessage::Shutdown | HostMessage::Search { .. } => {
+            HostMessage::Hello { .. }
+            | HostMessage::Shutdown
+            | HostMessage::Search { .. }
+            | HostMessage::CatalogSearch { .. } => {
                 unreachable!("the frame reader handles these messages")
             }
             HostMessage::Resolve { id, url } => match cloud.resolve(&url) {
-                Ok(tracks) => AddonMessage::Results {
-                    id,
-                    tracks,
-                    artists: vec![],
-                    collections: vec![],
-                },
+                Ok(tracks) => AddonMessage::Results { id, tracks },
                 Err(failure) => failure.into_message(id),
             },
             HostMessage::Artist { id, target } => match cloud.artist(&target) {
@@ -215,7 +276,7 @@ fn serve_general(
                 Err(failure) => failure.into_message(id),
             },
         };
-        send(&mut *writer.lock().expect("stdout writer"), &answer)?;
+        send(writer, &answer)?;
     }
     Ok(())
 }
@@ -224,7 +285,178 @@ fn read_error(error: FrameError) -> String {
     format!("input frame: {error}")
 }
 
-fn send(writer: &mut impl Write, message: &AddonMessage) -> Result<(), String> {
+fn send(writer: &Mutex<impl Write>, message: &AddonMessage) -> Result<(), String> {
     let frame = encode_frame(message).map_err(|error| format!("encode frame: {error}"))?;
-    write_frame(writer, &frame).map_err(|error| format!("write frame: {error}"))
+    write_frame(&mut *writer.lock().expect("stdout writer"), &frame)
+        .map_err(|error| format!("write frame: {error}"))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use banana_soundcloud::protocol::decode_addon;
+    use banana_soundcloud::soundcloud::{HOME_URL, HttpError, HttpResponse};
+    use std::sync::Condvar;
+
+    #[derive(Clone)]
+    struct MockHttp {
+        blocked: &'static str,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        entered: mpsc::Sender<()>,
+    }
+
+    impl Http for MockHttp {
+        fn get(
+            &self,
+            url: &str,
+            _: Duration,
+            _: &str,
+            _: usize,
+        ) -> Result<HttpResponse, HttpError> {
+            if !self.blocked.is_empty() && url.contains(self.blocked) {
+                let _ = self.entered.send(());
+                let (lock, wake) = &*self.gate;
+                let _guard = wake
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(8), |released| {
+                        !*released
+                    })
+                    .unwrap();
+            }
+            let body = if url == HOME_URL {
+                "client_id:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            } else {
+                r#"{"collection":[]}"#
+            };
+            Ok(HttpResponse {
+                status: 200,
+                retry_after: None,
+                body: body.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    struct FrameSink(mpsc::Sender<AddonMessage>);
+
+    impl Write for FrameSink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let answer = decode_addon(&bytes[4..]).expect("complete add-on frame");
+            self.0.send(answer).map_err(io::Error::other)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Harness {
+        tracks: mpsc::SyncSender<SearchRequest>,
+        catalog: mpsc::SyncSender<SearchRequest>,
+        writer: Arc<Mutex<FrameSink>>,
+        answers: mpsc::Receiver<AddonMessage>,
+        entered: mpsc::Receiver<()>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Harness {
+        fn new(blocked: &'static str) -> Self {
+            let (frames, answers) = mpsc::channel();
+            let (entered_tx, entered) = mpsc::channel();
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let cloud = SoundCloud::new(MockHttp {
+                blocked,
+                gate: Arc::clone(&gate),
+                entered: entered_tx,
+            });
+            let writer = Arc::new(Mutex::new(FrameSink(frames)));
+            let (tracks, catalog) = start_search_workers(&cloud, &writer).unwrap();
+            Self {
+                tracks,
+                catalog,
+                writer,
+                answers,
+                entered,
+                gate,
+            }
+        }
+
+        fn send(&self, lane: &mpsc::SyncSender<SearchRequest>, id: u32) {
+            dispatch_search(lane, id, "inoqx".into(), &self.writer).unwrap();
+        }
+
+        fn next(&self) -> AddonMessage {
+            self.answers
+                .recv_timeout(Duration::from_secs(6))
+                .expect("reply")
+        }
+
+        fn release(&self) {
+            let (lock, wake) = &*self.gate;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    #[test]
+    fn tracks_reply_while_catalog_hangs_and_a_late_endpoint_cannot_reply_twice() {
+        let h = Harness::new("/search/albums?");
+        let start = Instant::now();
+        h.send(&h.tracks, 7);
+        h.send(&h.catalog, 8);
+        h.entered.recv_timeout(Duration::from_secs(6)).unwrap();
+        assert!(matches!(h.next(), AddonMessage::Results { id: 7, .. }));
+        assert!(matches!(h.next(), AddonMessage::Catalog { id: 8, .. }));
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        h.release();
+        assert!(matches!(
+            h.answers.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn catalog_can_reply_first_even_when_the_host_sent_tracks_first() {
+        let h = Harness::new("/search/tracks?");
+        h.send(&h.tracks, 7);
+        h.send(&h.catalog, 8);
+        h.entered.recv_timeout(Duration::from_secs(6)).unwrap();
+        assert!(matches!(h.next(), AddonMessage::Catalog { id: 8, .. }));
+        h.release();
+        assert!(matches!(h.next(), AddonMessage::Results { id: 7, .. }));
+    }
+
+    #[test]
+    fn catalog_can_reply_without_a_track_search() {
+        let h = Harness::new("");
+        h.send(&h.catalog, 8);
+        assert!(matches!(h.next(), AddonMessage::Catalog { id: 8, .. }));
+    }
+
+    #[test]
+    fn no_catalog_endpoint_finishing_before_cutoff_returns_failed_once() {
+        let h = Harness::new("/search/");
+        h.send(&h.catalog, 8);
+        for _ in 0..3 {
+            h.entered.recv_timeout(Duration::from_secs(6)).unwrap();
+        }
+        assert!(matches!(
+            h.next(),
+            AddonMessage::Error {
+                id: 8,
+                code: ErrorCode::Failed,
+                ..
+            }
+        ));
+        h.release();
+        assert!(matches!(
+            h.answers.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+    }
 }
