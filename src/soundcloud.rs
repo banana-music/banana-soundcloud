@@ -452,14 +452,14 @@ impl<H: Http> SoundCloud<H> {
             tracks.extend(items.iter().filter_map(map_track));
             // No `next_href` is the end of the list. One that cannot be followed is not: the list goes on past what
             // this add-on can reach, and the page is told so.
-            let Some(href) = value
-                .get("next_href")
-                .and_then(Value::as_str)
-                .filter(|href| !href.is_empty())
-            else {
-                return Ok(ArtistTracksPage::end(tracks));
+            let href = match value.get("next_href") {
+                None | Some(Value::Null) => return Ok(ArtistTracksPage::end(tracks)),
+                Some(Value::String(href)) => Some(href.as_str()),
+                // A pointer that is there but is not text is not an end.
+                Some(_) => None,
             };
-            let following = sanitize_next_href(href, &path)
+            let following = href
+                .and_then(|href| sanitize_next_href(href, &path))
                 .and_then(|href| Url::parse(&href).ok()?.query().map(str::to_owned))
                 .filter(|following| !self.chain_has(user_id, following));
             let Some(following) = following else {
@@ -530,7 +530,8 @@ impl<H: Http> SoundCloud<H> {
         match from {
             None => chain.clear(),
             Some(query) => {
-                if let Some(at) = chain.iter().position(|asked| asked == query) {
+                let query = query_identity(query);
+                if let Some(at) = chain.iter().position(|asked| *asked == query) {
                     chain.truncate(at);
                 }
             }
@@ -544,17 +545,18 @@ impl<H: Http> SoundCloud<H> {
         if chain.len() >= TRACKS_STATE_PAGES {
             return false;
         }
-        chain.push(query.to_owned());
+        chain.push(query_identity(query));
         true
     }
 
     /// Whether a query was already asked in the chain being followed, which a pointer must not lead back to.
     fn chain_has(&self, user_id: u64, query: &str) -> bool {
+        let query = query_identity(query);
         let state = self.tracks.lock().expect("tracks state");
         state
             .chains
             .get(&user_id)
-            .is_some_and(|chain| chain.iter().any(|asked| asked == query))
+            .is_some_and(|chain| chain.contains(&query))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1378,6 +1380,19 @@ fn sanitize_next_href(next_href: &str, expected_path: &str) -> Option<String> {
         }
     }
     Some(clean.into())
+}
+
+/// What a query asks for, whatever the order of its parameters and however its values are written. Pages already asked for
+/// are remembered by this, so a pointer back to one is caught when SoundCloud lists the same parameters in another order.
+/// The query that is sent is never rewritten: this is only compared.
+fn query_identity(query: &str) -> String {
+    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    pairs.sort();
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish()
 }
 
 /// One page of an artist's tracks: the tracks, where the page after starts, and whether the list goes on past what this
@@ -2765,6 +2780,82 @@ mod tests {
         assert!(!retry.incomplete);
         assert_eq!(retry.next, None);
         assert_eq!(retry.tracks.len(), 2, "it went on to the last page");
+    }
+
+    #[test]
+    fn a_pointer_to_an_earlier_page_is_caught_whatever_order_its_parameters_are_in() {
+        // The same request again, with the same parameters written in another order, is still the same page.
+        let reordered = r#"{"collection":[
+            {"id":301,"title":"Newest","duration":150000,"user":{"username":"BigArtist"},"permalink_url":"https://soundcloud.com/bigartist/newest"}
+        ],"next_href":"https://api-v2.soundcloud.com/users/99/tracks?linked_partitioning=1&limit=20"}"#;
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, reordered),
+        ]));
+        let page = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
+        assert_eq!(page.tracks.len(), 1);
+        assert_eq!(page.next, None);
+        assert!(
+            page.incomplete,
+            "the list goes on, so the end is not claimed"
+        );
+        assert_eq!(
+            cloud.http.seen().len(),
+            3,
+            "the same page was not fetched again"
+        );
+
+        // A pointer that differs in a value is another page, and goes out as SoundCloud wrote it.
+        let other = r#"{"collection":[
+            {"id":301,"title":"Newest","duration":150000,"user":{"username":"BigArtist"},"permalink_url":"https://soundcloud.com/bigartist/newest"}
+        ],"next_href":"https://api-v2.soundcloud.com/users/99/tracks?offset=5&linked_partitioning=1&limit=20"}"#;
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, other),
+            Reply::Ok(200, None, TRACKS_LAST_PAGE),
+        ]));
+        let page = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
+        assert!(!page.incomplete);
+        assert!(
+            cloud.http.seen()[3].contains("offset=5&linked_partitioning=1&limit=20&client_id="),
+            "{:?}",
+            cloud.http.seen()
+        );
+    }
+
+    #[test]
+    fn a_next_pointer_that_is_empty_or_not_text_is_not_the_end_but_a_missing_or_null_one_is() {
+        for (pointer, incomplete) in [
+            (r#""next_href":null"#, false),
+            (r#""other":1"#, false),
+            (r#""next_href":"""#, true),
+            (r#""next_href":"   ""#, true),
+            (r#""next_href":5"#, true),
+            (r#""next_href":false"#, true),
+            (r#""next_href":{}"#, true),
+            (
+                r#""next_href":["https://api-v2.soundcloud.com/users/99/tracks?offset=5"]"#,
+                true,
+            ),
+        ] {
+            let body: &'static str = Box::leak(
+                format!(
+                    r#"{{"collection":[{{"id":301,"title":"Newest","duration":150000,"user":{{"username":"BigArtist"}},"permalink_url":"https://soundcloud.com/bigartist/newest"}}],{pointer}}}"#
+                )
+                .into_boxed_str(),
+            );
+            let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+                Reply::Ok(200, None, HOME),
+                Reply::Ok(200, None, APP_JS),
+                Reply::Ok(200, None, body),
+            ]));
+            let page = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
+            assert_eq!(page.tracks.len(), 1, "{pointer}");
+            assert_eq!(page.next, None, "{pointer}");
+            assert_eq!(page.incomplete, incomplete, "{pointer}");
+        }
     }
 
     #[test]
