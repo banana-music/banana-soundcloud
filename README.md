@@ -12,17 +12,17 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that sea
 
 ## What you get
 
-- Search SoundCloud from Banana's search bar, up to 50 tracks per search.
-- Paste a public SoundCloud track link, including `on.soundcloud.com` share links, and Banana opens that track. Playlists, profiles, and other sites are refused with `unsupported`.
+- Search SoundCloud from Banana's search bar. The add-on returns up to 50 tracks per search; Banana may show fewer when text is long.
+- The add-on also implements `resolve` for public SoundCloud track links, including `on.soundcloud.com` share links, refusing playlists, profiles, and other sites with `unsupported`. Banana does not call `resolve` yet; pasted links currently go through Banana's own code, which refuses `on.soundcloud.com` short links.
 - This add-on handles no audio and scrapes no stream URLs. Banana plays every track through SoundCloud's official Widget at the original permalink, so the uploader keeps the play and the credit.
 
 ## Install
 
-1. In Banana, open Settings, then Add-ons.
+1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
 2. Find SoundCloud (unofficial) and press Install.
 3. Turn it on. Newly installed add-ons start off.
 
-To remove it, press Uninstall on the same card. Banana keeps working without it.
+To remove it, press Uninstall and then Confirm uninstall on the same card. That deletes the add-on and its saved data. Banana keeps working without it.
 
 ## For developers
 
@@ -59,6 +59,7 @@ cargo build --release --locked
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+node --test tools/release-tools.test.mjs
 ```
 
 Tests run offline against fixture JSON and a fake HTTP layer. One optional live test is ignored by default and runs only when requested:
