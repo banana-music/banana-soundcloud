@@ -593,7 +593,13 @@ pub fn map_track(value: &Value) -> Option<Track> {
     let artwork_url = value
         .get("artwork_url")
         .and_then(Value::as_str)
-        .and_then(clean_artwork_url);
+        .and_then(clean_artwork_url)
+        .or_else(|| {
+            value
+                .pointer("/user/avatar_url")
+                .and_then(Value::as_str)
+                .and_then(clean_artwork_url)
+        });
     Some(Track {
         id: format!("soundcloud:tracks:{id}"),
         title,
@@ -837,7 +843,13 @@ fn clean_artwork_url(raw: &str) -> Option<String> {
         return None;
     }
     let host = url.host_str()?.to_ascii_lowercase();
-    (host == "sndcdn.com" || host.ends_with(".sndcdn.com")).then(|| raw.to_owned())
+    if !(host == "sndcdn.com" || host.ends_with(".sndcdn.com")) {
+        return None;
+    }
+    if url.path().to_ascii_lowercase().contains("default_avatar") {
+        return None;
+    }
+    Some(raw.to_owned())
 }
 
 /// Canonical form of a SoundCloud track permalink: `https://soundcloud.com/<owner>/<slug>`, with no query or fragment.
@@ -1755,6 +1767,64 @@ mod tests {
         );
         let at_limit: Value = serde_json::from_str(&at_limit).unwrap();
         assert_eq!(map_track(&at_limit).unwrap().duration_ms, Some(86_400_000));
+    }
+
+    #[test]
+    fn track_artwork_falls_back_to_uploader_avatar_and_drops_default_or_unsafe_avatars() {
+        // Real track artwork wins over the uploader's avatar.
+        let both: Value = serde_json::from_str(
+            r#"{"id":1,"title":"T","artwork_url":"https://i1.sndcdn.com/artworks-1-large.jpg","user":{"username":"A","avatar_url":"https://i1.sndcdn.com/avatars-1-large.jpg"},"permalink_url":"https://soundcloud.com/a/t"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            map_track(&both).unwrap().artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-1-large.jpg")
+        );
+
+        // Missing or refused track artwork falls back to a valid sndcdn uploader avatar.
+        let missing_art: Value = serde_json::from_str(
+            r#"{"id":2,"title":"T","artwork_url":null,"user":{"username":"kono","avatar_url":"https://i1.sndcdn.com/avatars-BZVFTBYglZN2j41F-xXIADg-large.jpg"},"permalink_url":"https://soundcloud.com/kono/screaming"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            map_track(&missing_art).unwrap().artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/avatars-BZVFTBYglZN2j41F-xXIADg-large.jpg")
+        );
+
+        let refused_art: Value = serde_json::from_str(
+            r#"{"id":3,"title":"T","artwork_url":"https://evil.test/art.jpg","user":{"username":"kono","avatar_url":"https://i1.sndcdn.com/avatars-abc-large.jpg"},"permalink_url":"https://soundcloud.com/kono/t"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            map_track(&refused_art).unwrap().artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/avatars-abc-large.jpg")
+        );
+
+        // SoundCloud's default avatar pictures are dropped so Banana keeps its placeholder.
+        for default_url in [
+            "https://a1.sndcdn.com/images/default_avatar_large.png",
+            "https://i1.sndcdn.com/images/DEFAULT_AVATAR_t500x500.png",
+        ] {
+            let value = serde_json::json!({
+                "id": 4,
+                "title": "T",
+                "artwork_url": null,
+                "user": {"username": "A", "avatar_url": default_url},
+                "permalink_url": "https://soundcloud.com/a/t"
+            });
+            assert_eq!(
+                map_track(&value).unwrap().artwork_url,
+                None,
+                "{default_url}"
+            );
+        }
+
+        // Non-sndcdn uploader avatars are dropped.
+        let bad_host: Value = serde_json::from_str(
+            r#"{"id":5,"title":"T","user":{"username":"A","avatar_url":"https://evil.test/avatar.jpg"},"permalink_url":"https://soundcloud.com/a/t"}"#,
+        )
+        .unwrap();
+        assert_eq!(map_track(&bad_host).unwrap().artwork_url, None);
     }
 
     #[test]
