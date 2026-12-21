@@ -21,6 +21,8 @@ fn main() -> ExitCode {
     }
 }
 
+use banana_soundcloud::soundcloud::verify_web_session;
+
 fn run() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -65,13 +67,18 @@ fn run() -> Result<(), String> {
         let answer = match message {
             HostMessage::Shutdown => return Ok(()),
             HostMessage::Hello { .. } => return Err("duplicate hello".into()),
-            // Token handling lands in the next commit; until then a handover reports a signed-out account.
-            HostMessage::AccountToken { id, token: _ } => AddonMessage::Account {
-                id,
-                signed_in: false,
-                display: None,
-                sign_in_window: false,
-            },
+            // The token is checked against api-v2.soundcloud.com/me and dropped when this arm ends; it is never kept.
+            HostMessage::AccountToken { id, token } => {
+                match verify_web_session(&token, std::time::Duration::from_secs(10)) {
+                    Ok(check) => AddonMessage::Account {
+                        id,
+                        signed_in: check.signed_in,
+                        display: check.display,
+                        sign_in_window: false,
+                    },
+                    Err(failure) => failure.into_message(id),
+                }
+            }
             HostMessage::Search { id, query } => match cloud.search(&query) {
                 Ok(tracks) => AddonMessage::Results { id, tracks },
                 Err(failure) => failure.into_message(id),
