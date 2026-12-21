@@ -1,0 +1,12 @@
+{
+  "kind": "track",
+  "id": 987,
+  "title": "Resolved Song",
+  "duration": 180000,
+  "permalink_url": "https://soundcloud.com/artist-name/resolved-song",
+  "artwork_url": null,
+  "user": { "username": "Artist Name", "permalink_url": "https://soundcloud.com/artist-name" },
+  "genre": "Electronic",
+  "streamable": true,
+  "playback_count": 1200
+}

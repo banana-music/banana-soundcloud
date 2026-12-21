@@ -1,0 +1,113 @@
+//! Starts the built add-on executable and checks the stdio handshake and shutdown paths. No network call is made here:
+//! only hello, shutdown, end of input and protocol violations are sent.
+
+use std::io::{Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve"],"name":"SoundCloud (unofficial)"}"#;
+
+fn start() -> Child {
+    Command::new(env!("CARGO_BIN_EXE_banana-soundcloud"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("add-on executable starts")
+}
+
+fn send(stdin: &mut ChildStdin, body: &str) {
+    let bytes = body.as_bytes();
+    stdin
+        .write_all(&(bytes.len() as u32).to_le_bytes())
+        .unwrap();
+    stdin.write_all(bytes).unwrap();
+    stdin.flush().unwrap();
+}
+
+fn recv(stdout: &mut ChildStdout) -> String {
+    let mut length = [0u8; 4];
+    stdout.read_exact(&mut length).unwrap();
+    let mut body = vec![0u8; u32::from_le_bytes(length) as usize];
+    stdout.read_exact(&mut body).unwrap();
+    String::from_utf8(body).unwrap()
+}
+
+fn rest(stdout: &mut ChildStdout) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    stdout.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn hello_is_answered_then_shutdown_exits_cleanly_with_no_more_output() {
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    send(
+        &mut stdin,
+        r#"{"type":"hello","protocol":1,"banana":"0.1.0"}"#,
+    );
+    assert_eq!(recv(&mut stdout), HELLO_REPLY);
+    send(&mut stdin, r#"{"type":"shutdown"}"#);
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "shutdown exits with code 0");
+    assert!(
+        rest(&mut stdout).is_empty(),
+        "nothing follows the hello frame"
+    );
+}
+
+#[test]
+fn end_of_input_after_hello_exits_cleanly() {
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    send(
+        &mut stdin,
+        r#"{"type":"hello","protocol":1,"banana":"0.1.0"}"#,
+    );
+    assert_eq!(recv(&mut stdout), HELLO_REPLY);
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "stdin EOF exits with code 0");
+    assert!(rest(&mut stdout).is_empty());
+}
+
+#[test]
+fn a_request_before_hello_or_with_unknown_fields_is_refused_without_an_answer() {
+    // First frame is not hello.
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    send(&mut stdin, r#"{"type":"shutdown"}"#);
+    drop(stdin);
+    assert!(!child.wait().unwrap().success());
+    assert!(
+        rest(&mut stdout).is_empty(),
+        "no protocol frame after a bad start"
+    );
+
+    // Unknown field on a search after a good hello.
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    send(
+        &mut stdin,
+        r#"{"type":"hello","protocol":1,"banana":"0.1.0"}"#,
+    );
+    assert_eq!(recv(&mut stdout), HELLO_REPLY);
+    send(
+        &mut stdin,
+        r#"{"type":"search","id":1,"query":"anything","extra":1}"#,
+    );
+    drop(stdin);
+    assert!(
+        !child.wait().unwrap().success(),
+        "a malformed host frame ends the process"
+    );
+    assert!(
+        rest(&mut stdout).is_empty(),
+        "the bad request got no answer"
+    );
+}

@@ -1,0 +1,95 @@
+{
+  "collection": [
+    {
+      "id": 123456789,
+      "kind": "track",
+      "title": "Night Drive",
+      "duration": 215000,
+      "permalink_url": "https://soundcloud.com/uploader/night-drive",
+      "artwork_url": "https://i1.sndcdn.com/artworks-abc-large.jpg",
+      "user": { "username": "Uploader", "permalink_url": "https://soundcloud.com/uploader" },
+      "publisher_metadata": { "album_title": "Optional" },
+      "streamable": true
+    },
+    {
+      "id": 42,
+      "kind": "track",
+      "title": "  Second Track  ",
+      "duration": 0,
+      "permalink_url": "https://www.soundcloud.com/other/second-track/?si=xyz",
+      "artwork_url": "http://i1.sndcdn.com/insecure.jpg",
+      "user": { "username": "Other" }
+    },
+    {
+      "id": 3,
+      "kind": "track",
+      "title": "No Artist",
+      "duration": 1000,
+      "permalink_url": "https://soundcloud.com/a/no-artist"
+    },
+    {
+      "id": 4,
+      "kind": "track",
+      "title": "Blank Artist",
+      "duration": 1000,
+      "permalink_url": "https://soundcloud.com/a/blank-artist",
+      "user": { "username": "   " }
+    },
+    {
+      "id": 5,
+      "kind": "track",
+      "title": "   ",
+      "duration": 1000,
+      "permalink_url": "https://soundcloud.com/a/blank-title",
+      "user": { "username": "A" }
+    },
+    {
+      "id": 6,
+      "kind": "track",
+      "title": "No Permalink",
+      "duration": 1000,
+      "user": { "username": "A" }
+    },
+    {
+      "id": 7,
+      "kind": "track",
+      "title": "Playlist Link",
+      "duration": 1000,
+      "permalink_url": "https://soundcloud.com/a/sets/b",
+      "user": { "username": "A" }
+    },
+    {
+      "id": 8,
+      "kind": "track",
+      "title": "Profile Link",
+      "duration": 1000,
+      "permalink_url": "https://soundcloud.com/a",
+      "user": { "username": "A" }
+    },
+    {
+      "id": 9,
+      "kind": "track",
+      "title": "Other Host",
+      "duration": 1000,
+      "permalink_url": "https://soundcloud.com.evil.test/a/b",
+      "user": { "username": "A" }
+    },
+    {
+      "kind": "track",
+      "title": "No Id",
+      "duration": 1000,
+      "permalink_url": "https://soundcloud.com/a/no-id",
+      "user": { "username": "A" }
+    },
+    {
+      "id": 11,
+      "kind": "track",
+      "title": "Reserved Owner",
+      "duration": 1000,
+      "permalink_url": "https://soundcloud.com/discover/reserved",
+      "user": { "username": "A" }
+    }
+  ],
+  "total_results": 11,
+  "next_href": null
+}
