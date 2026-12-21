@@ -1,4 +1,4 @@
-Using this code to connect to SoundCloud's API is probably forbidden by them. Use at your own risk.
+Unofficial. Use at your own risk.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banana-soundcloud-hero-dark.png" />
@@ -39,7 +39,7 @@ The full protocol is documented in Banana's [docs/addons.md](https://github.com/
 ## Layout
 
 ```
-addon.json                manifest; id soundcloud-web, version 0.1.0
+addon.json                manifest; id soundcloud-web, version 0.1.1
 src/protocol.rs           frames, host and add-on messages, limits, golden frame tests
 src/soundcloud.rs         client id discovery, search, resolve, mapping, error mapping, tests
 src/main.rs               hello handshake and request loop

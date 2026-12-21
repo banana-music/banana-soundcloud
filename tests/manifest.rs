@@ -7,7 +7,7 @@ use std::path::Path;
 const MANIFEST: &str = include_str!("../addon.json");
 const README: &str = include_str!("../README.md");
 const CARGO: &str = include_str!("../Cargo.toml");
-const DISCLAIMER: &str = "Using this code to connect to SoundCloud's API is probably forbidden by them. Use at your own risk.";
+const DISCLAIMER: &str = "Unofficial. Use at your own risk.";
 
 fn keys_of(value: &Value) -> BTreeSet<&str> {
     value
@@ -39,7 +39,7 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
     assert_eq!(value["schema"], 1);
     assert_eq!(value["id"], "soundcloud-web");
     assert_eq!(value["name"], "SoundCloud (unofficial)");
-    assert_eq!(value["version"], "0.1.0");
+    assert_eq!(value["version"], "0.1.1");
     assert_eq!(value["kind"], "provider");
     assert_eq!(
         value["description"],
