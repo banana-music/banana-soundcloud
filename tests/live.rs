@@ -6,7 +6,7 @@ use banana_soundcloud::soundcloud::{RealHttp, SoundCloud};
 #[test]
 #[ignore]
 fn live_search_returns_tracks() {
-    let mut cloud = SoundCloud::new(RealHttp);
+    let mut cloud = SoundCloud::new(RealHttp::default());
     match cloud.search("daft punk") {
         Ok(tracks) => {
             assert!(!tracks.is_empty(), "live search returned no tracks");
