@@ -2041,3 +2041,137 @@ mod tests {
         );
     }
 }
+
+/// What SoundCloud's own account endpoint said about a web session token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountCheck {
+    pub signed_in: bool,
+    pub display: Option<String>,
+}
+
+/// Reads `GET https://api-v2.soundcloud.com/me` (the same endpoint SoundCloud's own web player uses with
+/// `Authorization: OAuth <oauth_token>`). A 200 with a username or permalink is signed in; 401 or 403 is signed out.
+pub fn parse_account_check(status: u16, body: &[u8]) -> AccountCheck {
+    let signed_out = AccountCheck {
+        signed_in: false,
+        display: None,
+    };
+    if status != 200 {
+        return signed_out;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return signed_out;
+    };
+    let name = value
+        .get("username")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("permalink").and_then(serde_json::Value::as_str));
+    let display = name
+        .map(|raw| {
+            raw.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(60)
+                .collect::<String>()
+        })
+        .filter(|name| !name.trim().is_empty());
+    let signed_in = display.is_some();
+    AccountCheck { signed_in, display }
+}
+
+/// Checks a SoundCloud web session token against `api-v2.soundcloud.com/me`. The token is sent only to that host, as
+/// the `oauth_token` cookie and an `Authorization: OAuth` header, on a request that never follows redirects. It is
+/// never logged, stored or cloned beyond the frame that delivered it. A rejected session answers signed out; 429,
+/// server errors and transport failures answer an error so the caller can keep the token and report what happened.
+pub fn verify_web_session(
+    token: &crate::protocol::AccountToken,
+    timeout: std::time::Duration,
+) -> Result<AccountCheck, Failure> {
+    use std::io::Read as _;
+    let failed = || Failure::code(crate::protocol::ErrorCode::Failed);
+    let offline = || Failure::code(crate::protocol::ErrorCode::Offline);
+    let exposed = token.expose();
+    if !crate::protocol::is_account_token(exposed)
+        || exposed.bytes().any(|b| matches!(b, b';' | b'\r' | b'\n'))
+    {
+        return Ok(AccountCheck {
+            signed_in: false,
+            display: None,
+        });
+    }
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .https_only(true)
+        // A redirect could carry the token to another host, so none is followed.
+        .max_redirects(0)
+        .max_response_header_size(32 * 1024)
+        .http_status_as_error(false)
+        .user_agent(USER_AGENT)
+        .build()
+        .new_agent();
+    let response = agent
+        .get("https://api-v2.soundcloud.com/me")
+        .header("Accept", "application/json")
+        .header("Authorization", &format!("OAuth {exposed}"))
+        .header("Cookie", &format!("oauth_token={exposed}"))
+        .call()
+        .map_err(|_| offline())?;
+    let status = response.status().as_u16();
+    match status {
+        429 => {
+            return Err(Failure {
+                code: crate::protocol::ErrorCode::RateLimited,
+                retry_after_ms: None,
+            });
+        }
+        200..=299 => {}
+        300..=399 | 500..=599 => return Err(failed()),
+        _ => return Ok(parse_account_check(status, &[])),
+    }
+    let mut body = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(256 * 1024 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| offline())?;
+    if body.len() > 256 * 1024 {
+        return Err(failed());
+    }
+    Ok(parse_account_check(status, &body))
+}
+
+#[cfg(test)]
+mod account_check_tests {
+    use super::*;
+
+    #[test]
+    fn account_check_reads_the_display_name_and_trims_it() {
+        let check =
+            parse_account_check(200, br#"{"id":1,"username":"  Nate  ","permalink":"nate"}"#);
+        assert!(check.signed_in);
+        assert_eq!(check.display.as_deref(), Some("Nate"));
+        let fallback = parse_account_check(200, br#"{"permalink":"nate"}"#);
+        assert_eq!(fallback.display.as_deref(), Some("nate"));
+        let long = parse_account_check(
+            200,
+            format!(r#"{{"username":"{}"}}"#, "n".repeat(80)).as_bytes(),
+        );
+        assert_eq!(long.display.as_ref().map(|d| d.chars().count()), Some(60));
+    }
+
+    #[test]
+    fn account_check_treats_rejections_failures_and_junk_as_signed_out() {
+        for (status, body) in [
+            (401, r#"{"error":"unauthorized"}"#.as_bytes()),
+            (403, b""),
+            (500, b"oops"),
+            (200, b"not json"),
+            (200, b"{}"),
+        ] {
+            let check = parse_account_check(status, body);
+            assert!(!check.signed_in, "{status}");
+            assert_eq!(check.display, None, "{status}");
+        }
+    }
+}
