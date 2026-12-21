@@ -118,7 +118,8 @@ impl TrackTurn {
 // Track requests run in order. The latest accepted turn covers both running and queued work.
 struct SearchLanes {
     tracks: mpsc::SyncSender<SearchRequest>,
-    catalog: mpsc::SyncSender<SearchRequest>,
+    catalog_ready: mpsc::SyncSender<()>,
+    catalog_pending: Arc<Mutex<Option<SearchRequest>>>,
     latest_track: Option<Arc<TrackTurn>>,
 }
 
@@ -132,7 +133,29 @@ impl SearchLanes {
     }
 
     fn catalog(&self, id: u32, query: String, writer: &Mutex<impl Write>) -> Result<(), String> {
-        dispatch_search(&self.catalog, id, query, self.latest_track.clone(), writer)?;
+        let superseded = {
+            let mut pending = self.catalog_pending.lock().expect("pending catalog");
+            let received = Instant::now();
+            let superseded = pending.replace(SearchRequest {
+                id,
+                query,
+                deadline: received + OPERATION_BUDGET,
+                received,
+                track_turn: self.latest_track.clone(),
+            });
+            match self.catalog_ready.try_send(()) {
+                Ok(()) | Err(mpsc::TrySendError::Full(())) => superseded,
+                Err(mpsc::TrySendError::Disconnected(())) => {
+                    return Err("catalog worker stopped".into());
+                }
+            }
+        };
+        if let Some(request) = superseded {
+            send(
+                writer,
+                &Failure::code(ErrorCode::Failed).into_message(request.id),
+            )?;
+        }
         Ok(())
     }
 }
@@ -157,7 +180,7 @@ where
     let tracks = start_search_worker("soundcloud-search", 8, writer, move |pending, writer| {
         // Warm the shared client id before the first track request.
         let _ = track_cloud.warm_client_id(Duration::from_secs(2));
-        serve_searches(pending, writer, true, |request| {
+        serve_track_searches(pending, writer, |request| {
             track_cloud
                 .search_until(&request.query, request.deadline)
                 .map(|tracks| AddonMessage::Results {
@@ -169,17 +192,32 @@ where
     let catalog_cloud = cloud.share();
     let catalog =
         CatalogSearch::new(cloud).map_err(|error| format!("start catalog endpoint: {error}"))?;
-    let catalogs = start_search_worker("soundcloud-catalog", 1, writer, move |pending, writer| {
-        serve_searches(pending, writer, false, |request| {
-            if let Some(turn) = &request.track_turn {
-                turn.wait(request.received + CATALOG_TRACK_WAIT);
+    let catalog_pending = Arc::new(Mutex::new(None::<SearchRequest>));
+    let pending = Arc::clone(&catalog_pending);
+    let worker_writer = Arc::clone(writer);
+    let (catalog_ready, ready) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("soundcloud-catalog".into())
+        .spawn(move || {
+            for () in ready {
+                let request = pending.lock().expect("pending catalog").take();
+                let Some(request) = request else { continue };
+                if let Some(turn) = &request.track_turn {
+                    turn.wait(request.received + CATALOG_TRACK_WAIT);
+                }
+                let answer = catalog
+                    .search(&catalog_cloud, request.id, &request.query, request.deadline)
+                    .unwrap_or_else(|failure| failure.into_message(request.id));
+                if send(&worker_writer, &answer).is_err() {
+                    break;
+                }
             }
-            catalog.search(&catalog_cloud, request.id, &request.query, request.deadline)
-        });
-    })?;
+        })
+        .map_err(|error| format!("start soundcloud-catalog worker: {error}"))?;
     Ok(SearchLanes {
         tracks,
-        catalog: catalogs,
+        catalog_ready,
+        catalog_pending,
         latest_track: None,
     })
 }
@@ -199,16 +237,15 @@ fn start_search_worker<W: Write + Send + 'static>(
     Ok(requests)
 }
 
-fn serve_searches(
+fn serve_track_searches(
     pending: mpsc::Receiver<SearchRequest>,
     writer: &Mutex<impl Write>,
-    finishes_track_turn: bool,
     answer: impl Fn(&SearchRequest) -> Result<AddonMessage, Failure>,
 ) {
     for request in pending {
         let message = answer(&request).unwrap_or_else(|failure| failure.into_message(request.id));
         let sent = send(writer, &message);
-        if finishes_track_turn && let Some(turn) = request.track_turn {
+        if let Some(turn) = request.track_turn {
             turn.finish();
         }
         if sent.is_err() {
@@ -472,6 +509,23 @@ mod search_tests {
         fn drop(&mut self) {
             self.release();
         }
+    }
+
+    #[test]
+    fn a_third_catalog_query_replaces_the_second_while_the_first_runs() {
+        let h = Harness::new("/search/albums?");
+        h.catalog(1);
+        h.entered.recv_timeout(Duration::from_secs(6)).unwrap();
+        h.catalog(2);
+        h.catalog(3);
+        assert!(matches!(h.next(), AddonMessage::Error { id: 2, .. }));
+        h.release();
+        assert!(matches!(h.next(), AddonMessage::Catalog { id: 1, .. }));
+        assert!(matches!(h.next(), AddonMessage::Catalog { id: 3, .. }));
+        assert!(matches!(
+            h.answers.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
     }
 
     #[test]
