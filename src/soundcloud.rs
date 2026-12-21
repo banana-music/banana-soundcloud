@@ -650,9 +650,6 @@ impl CatalogSearch {
         }
         cloud.client_id(deadline)?;
         let cutoff = deadline.min(Instant::now() + CATALOG_BUDGET);
-        // Let the track worker claim a pooled connection before catalog calls compete for it.
-        let head_start = Duration::from_millis(50);
-        thread::sleep(head_start.min(cutoff.saturating_duration_since(Instant::now())));
         let (reply, results) = mpsc::channel();
         for worker in &self.workers {
             if worker
