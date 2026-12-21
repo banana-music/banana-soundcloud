@@ -144,11 +144,44 @@ fn readme_leads_with_the_disclaimer_and_says_playback_is_the_widgets() {
     );
 }
 
+fn assert_all_uses_pinned_to_sha(workflow: &str, name: &str) {
+    let mut found = 0;
+    for line in workflow.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("- uses:")
+            .or_else(|| trimmed.strip_prefix("uses:"));
+        let Some(rest) = rest else { continue };
+        let target = rest.split('#').next().unwrap_or("").trim();
+        let Some((_, sha)) = target.rsplit_once('@') else {
+            panic!("{name}: uses line missing @<40-hex-sha>: {target}");
+        };
+        assert!(
+            sha.len() == 40
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{name}: action ref is not a 40-char lowercase hex SHA: {target}"
+        );
+        found += 1;
+    }
+    assert!(found > 0, "{name}: expected at least one uses: line");
+}
+
 #[test]
 fn workflows_keep_live_calls_out_of_ci_and_sign_only_on_tags() {
     let ci = include_str!("../.github/workflows/ci.yml");
     let release = include_str!("../.github/workflows/release.yml");
-    for needle in ["cargo fmt", "cargo clippy", "cargo test", "windows-latest"] {
+    assert_all_uses_pinned_to_sha(ci, "ci.yml");
+    assert_all_uses_pinned_to_sha(release, "release.yml");
+    for needle in [
+        "cargo fmt",
+        "cargo clippy",
+        "cargo test",
+        "node --test tools/release-tools.test.mjs",
+        "windows-latest",
+        "persist-credentials: false",
+    ] {
         assert!(ci.contains(needle), "CI runs {needle}");
     }
     assert!(
@@ -162,16 +195,10 @@ fn workflows_keep_live_calls_out_of_ci_and_sign_only_on_tags() {
     assert!(release.contains("BANANA_ADDON_PUBLIC_KEY"));
     assert!(release.contains("--require-public-key"));
     assert!(release.contains("--draft"));
+    assert!(release.contains("persist-credentials: false"));
     assert!(release.contains("banana-addon.json.sig"));
-    assert!(
-        !ci.contains("@v4") && !ci.contains("@stable"),
-        "CI pins every action to a commit SHA"
-    );
-    assert!(
-        !release.contains("@v4") && !release.contains("@stable"),
-        "release workflow pins every action to a commit SHA"
-    );
     assert!(Path::new("rust-toolchain.toml").is_file());
+    assert!(Path::new("tools/release-tools.test.mjs").is_file());
     for asset in ["banana-soundcloud.exe", "addon.json", "banana-addon.json"] {
         assert!(release.contains(asset), "release mentions {asset}");
     }

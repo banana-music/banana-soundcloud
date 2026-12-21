@@ -45,10 +45,11 @@ let totalBytes = 0;
 const files = wanted.map(({asset, path: rel}) => {
   const full = path.join(out, rel);
   if (!fs.existsSync(full)) fail('staged file is missing: ' + rel);
-  const bytes = fs.readFileSync(full);
-  if (bytes.length > MAX_FILE_BYTES) {
-    fail(`${rel} exceeds 64 MiB limit (${bytes.length} bytes)`);
+  const stat = fs.statSync(full);
+  if (stat.size > MAX_FILE_BYTES) {
+    fail(`${rel} exceeds 64 MiB limit (${stat.size} bytes)`);
   }
+  const bytes = fs.readFileSync(full);
   totalBytes += bytes.length;
   return {
     asset,

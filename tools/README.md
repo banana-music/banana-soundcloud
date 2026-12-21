@@ -26,6 +26,6 @@ BANANA_ADDON_SIGNING_KEY=<secret> BANANA_ADDON_PUBLIC_KEY=<pubkey> node tools/si
 Signs the exact bytes of the index with Ed25519, verifies the signature, and writes the 64 raw signature bytes. Keys come from the environment only and are never printed or stored in the repository.
 
 - **Private key format (`BANANA_ADDON_SIGNING_KEY`)**: a 32-byte Ed25519 seed, written either as 64 hex characters or as base64 of the same 32 bytes (RFC 8032 / OpenSSL `genpkey -algorithm ED25519` seed).
-- **Public key format (`BANANA_ADDON_PUBLIC_KEY`)**: the matching 32-byte raw Ed25519 public key as 64 hex characters or base64. Passing `--require-public-key` (used by `.github/workflows/release.yml`) fails the job if the variable is missing or does not match the signing key.
+- **Public key format (`BANANA_ADDON_PUBLIC_KEY`)**: the matching 32-byte raw Ed25519 public key as 64 hex characters or base64. Passing `--require-public-key` (used by `.github/workflows/release.yml`) fails the job if the variable is missing or does not match the signing key. Local dry runs via `scripts/make-release.ps1` do not pass `--require-public-key`, though they still verify against `BANANA_ADDON_PUBLIC_KEY` when set.
 
-No signing key is committed to this repository. Release `v0.1.0` was published on 2026-12-21. The signing secret lives in the protected `release-sign` GitHub Environment (`BANANA_ADDON_SIGNING_KEY`), paired with the `BANANA_ADDON_PUBLIC_KEY` variable.
+No signing key is committed to this repository. Release `v0.1.0` was published on 2026-12-21. The signing secret lives in the protected `release-sign` GitHub Environment (`BANANA_ADDON_SIGNING_KEY`), paired with the `BANANA_ADDON_PUBLIC_KEY` environment variable.
