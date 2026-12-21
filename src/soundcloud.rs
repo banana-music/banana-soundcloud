@@ -171,7 +171,32 @@ pub struct SoundCloud<H: Http> {
     http: H,
     client_id: Arc<Mutex<Option<String>>>,
     budget: Duration,
+    tracks: Arc<Mutex<TracksState>>,
 }
+
+/// What the add-on itself found out while listing an artist's tracks, shared by its workers. A cursor comes from the host
+/// and is only believed as far as this says: the artist behind a permalink is the one SoundCloud named for it, and a
+/// pointer that leads back to a page already asked for never goes round again.
+#[derive(Default)]
+struct TracksState {
+    /// The user id SoundCloud gave a permalink's owner (lowercase), whenever this add-on resolved one.
+    users: HashMap<String, u64>,
+    /// The queries asked for each user's list, in order, as far as the list has been followed.
+    chains: HashMap<u64, Vec<String>>,
+}
+
+/// The owner in a user permalink (the last part of its path), lowercase, as SoundCloud treats permalinks.
+fn permalink_owner(permalink: &str) -> String {
+    permalink
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// How many artists and how many pages of one artist's list are remembered. Past either, a list is cut short, not followed.
+const TRACKS_STATE_USERS: usize = 64;
+const TRACKS_STATE_PAGES: usize = 2000;
 
 impl<H: Http> SoundCloud<H> {
     pub fn new(http: H) -> Self {
@@ -179,6 +204,7 @@ impl<H: Http> SoundCloud<H> {
             http,
             client_id: Arc::default(),
             budget: OPERATION_BUDGET,
+            tracks: Arc::default(),
         }
     }
 
@@ -199,6 +225,7 @@ impl<H: Http> SoundCloud<H> {
             http: self.http.clone(),
             client_id: Arc::clone(&self.client_id),
             budget: self.budget,
+            tracks: Arc::clone(&self.tracks),
         }
     }
 
@@ -370,7 +397,12 @@ impl<H: Http> SoundCloud<H> {
                     .ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
                 let same = match &user_ref {
                     UserRef::Id(id) => *id == user_id,
-                    UserRef::Permalink(_) => cursor_owner.eq_ignore_ascii_case(&owner),
+                    // The cursor names an owner and an id, and both come from the caller. The id is believed only when
+                    // SoundCloud gave it for this permalink: the one this add-on resolved, or resolves now.
+                    UserRef::Permalink(permalink) => {
+                        cursor_owner.eq_ignore_ascii_case(&owner)
+                            && self.resolved_user(permalink, deadline)? == user_id
+                    }
                 };
                 if !same {
                     return Err(Failure::code(ErrorCode::Unsupported));
@@ -378,28 +410,9 @@ impl<H: Http> SoundCloud<H> {
                 (user_id, query)
             }
             None => {
-                let id = match user_ref {
-                    UserRef::Id(id) => id,
-                    UserRef::Permalink(permalink) => {
-                        let body = self.api_get(
-                            |client_id| {
-                                format!(
-                                    "{API_BASE}/resolve?url={}&client_id={client_id}",
-                                    encode_component(&permalink)
-                                )
-                            },
-                            deadline,
-                            MAX_API_BYTES,
-                        )?;
-                        let user: Value = serde_json::from_slice(&body)
-                            .map_err(|_| Failure::code(ErrorCode::Failed))?;
-                        if user.get("kind").and_then(Value::as_str) != Some("user") {
-                            return Err(Failure::code(ErrorCode::Unsupported));
-                        }
-                        user.get("id")
-                            .and_then(Value::as_u64)
-                            .ok_or_else(|| Failure::code(ErrorCode::Failed))?
-                    }
+                let id = match &user_ref {
+                    UserRef::Id(id) => *id,
+                    UserRef::Permalink(permalink) => self.resolve_user(permalink, deadline)?,
                 };
                 (
                     id,
@@ -409,10 +422,14 @@ impl<H: Http> SoundCloud<H> {
         };
         let path = format!("/users/{user_id}/tracks");
         let mut tracks: Vec<Track> = Vec::new();
-        // Every query this page asked for, so a pointer that leads back to one of them is caught and not followed.
-        let mut asked: HashSet<String> = HashSet::new();
+        // A list asked for from the start begins a new chain of pages. A page that carries on joins the chain it came from, at
+        // the page it names: pages after it are asked for again (a retry), and the ones before it are what a pointer must
+        // never lead back to, also when that pointer comes a page later.
+        self.begin_chain(user_id, cursor.is_some().then_some(query.as_str()));
         for _ in 0..MAX_TRACKS_REQUESTS {
-            asked.insert(query.clone());
+            if !self.extend_chain(user_id, &query) {
+                return Ok(ArtistTracksPage::cut_short(tracks));
+            }
             let base = format!("{API_BASE}{path}?{query}");
             let body = match self.api_get(
                 |client_id| append_client_id(&base, client_id),
@@ -444,7 +461,7 @@ impl<H: Http> SoundCloud<H> {
             };
             let following = sanitize_next_href(href, &path)
                 .and_then(|href| Url::parse(&href).ok()?.query().map(str::to_owned))
-                .filter(|following| !asked.contains(following));
+                .filter(|following| !self.chain_has(user_id, following));
             let Some(following) = following else {
                 return Ok(ArtistTracksPage::cut_short(tracks));
             };
@@ -455,6 +472,89 @@ impl<H: Http> SoundCloud<H> {
         }
         // A page may be empty and still have more after it, when SoundCloud's own pages ran out the requests it was given.
         Ok(ArtistTracksPage::more(tracks, user_id, &owner, &query))
+    }
+
+    /// The id SoundCloud gives the owner of a user permalink, remembered so a later page of that artist's list can check the
+    /// id its cursor names against something this add-on was told, not something the caller said.
+    fn resolve_user(&mut self, permalink: &str, deadline: Instant) -> Result<u64, Failure> {
+        let body = self.api_get(
+            |client_id| {
+                format!(
+                    "{API_BASE}/resolve?url={}&client_id={client_id}",
+                    encode_component(permalink)
+                )
+            },
+            deadline,
+            MAX_API_BYTES,
+        )?;
+        let user: Value =
+            serde_json::from_slice(&body).map_err(|_| Failure::code(ErrorCode::Failed))?;
+        if user.get("kind").and_then(Value::as_str) != Some("user") {
+            return Err(Failure::code(ErrorCode::Unsupported));
+        }
+        let id = user
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+        let mut state = self.tracks.lock().expect("tracks state");
+        if state.users.len() >= TRACKS_STATE_USERS {
+            state.users.clear();
+        }
+        state.users.insert(permalink_owner(permalink), id);
+        Ok(id)
+    }
+
+    /// The id resolved for a permalink's owner earlier, or one more lookup when this add-on has none.
+    fn resolved_user(&mut self, permalink: &str, deadline: Instant) -> Result<u64, Failure> {
+        let known = self
+            .tracks
+            .lock()
+            .expect("tracks state")
+            .users
+            .get(&permalink_owner(permalink))
+            .copied();
+        match known {
+            Some(id) => Ok(id),
+            None => self.resolve_user(permalink, deadline),
+        }
+    }
+
+    /// Starts the chain of queries a list is followed by. From the start it is empty. From a cursor it keeps what was asked
+    /// before the page the cursor names, and forgets the page itself and any after it, which are about to be asked again.
+    fn begin_chain(&self, user_id: u64, from: Option<&str>) {
+        let mut state = self.tracks.lock().expect("tracks state");
+        if !state.chains.contains_key(&user_id) && state.chains.len() >= TRACKS_STATE_USERS {
+            state.chains.clear();
+        }
+        let chain = state.chains.entry(user_id).or_default();
+        match from {
+            None => chain.clear(),
+            Some(query) => {
+                if let Some(at) = chain.iter().position(|asked| asked == query) {
+                    chain.truncate(at);
+                }
+            }
+        }
+    }
+
+    /// Notes a query that is about to be asked. False when the chain is as long as this add-on follows.
+    fn extend_chain(&self, user_id: u64, query: &str) -> bool {
+        let mut state = self.tracks.lock().expect("tracks state");
+        let chain = state.chains.entry(user_id).or_default();
+        if chain.len() >= TRACKS_STATE_PAGES {
+            return false;
+        }
+        chain.push(query.to_owned());
+        true
+    }
+
+    /// Whether a query was already asked in the chain being followed, which a pointer must not lead back to.
+    fn chain_has(&self, user_id: u64, query: &str) -> bool {
+        let state = self.tracks.lock().expect("tracks state");
+        state
+            .chains
+            .get(&user_id)
+            .is_some_and(|chain| chain.iter().any(|asked| asked == query))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1453,6 +1553,7 @@ mod tests {
             ]),
             client_id: Arc::clone(&browse.client_id),
             budget: OPERATION_BUDGET,
+            tracks: Arc::default(),
         };
         assert!(!refresh.search("night drive").unwrap().is_empty());
         assert_eq!(search.cached_client_id().as_deref(), Some(NEW_ID));
@@ -2470,22 +2571,67 @@ mod tests {
             assert_eq!(failure.code, ErrorCode::Unsupported, "{target}");
             assert!(cloud.http.seen().is_empty(), "{target} reached the network");
         }
-        // The same artist, by link in any case or by id, carries on without a lookup.
-        for target in ["https://soundcloud.com/BigArtist", "soundcloud:users:99"] {
-            let http = FakeHttp::new(vec![
-                Reply::Ok(200, None, HOME),
-                Reply::Ok(200, None, APP_JS),
-                Reply::Ok(200, None, TRACKS_LAST_PAGE),
-            ]);
-            let mut cloud = SoundCloud::new(http);
-            let page = cloud.artist_tracks(target, Some(cursor));
-            // An id has no owner to compare, so a cursor made for a link carries on for that id only when the id matches.
-            assert!(page.is_ok(), "{target}");
-            assert!(
-                !cloud.http.seen().iter().any(|url| url.contains("/resolve")),
-                "{target}"
-            );
-        }
+        // The same artist by id carries on without a lookup, when the id is the cursor's.
+        let http = FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, TRACKS_LAST_PAGE),
+        ]);
+        let mut cloud = SoundCloud::new(http);
+        assert!(
+            cloud
+                .artist_tracks("soundcloud:users:99", Some(cursor))
+                .is_ok()
+        );
+        assert!(!cloud.http.seen().iter().any(|url| url.contains("/resolve")));
+        // By link, the id in the cursor is believed only when SoundCloud gives the same id for that link. A cursor that says
+        // 99 for a link SoundCloud says is 77 asks for nothing.
+        let http = FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(
+                200,
+                None,
+                r#"{"kind":"user","id":77,"username":"BigArtist","permalink_url":"https://soundcloud.com/bigartist"}"#,
+            ),
+        ]);
+        let mut cloud = SoundCloud::new(http);
+        let failure = cloud
+            .artist_tracks("https://soundcloud.com/BigArtist", Some(cursor))
+            .unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Unsupported);
+        let seen = cloud.http.seen();
+        assert!(seen.iter().any(|url| url.contains("/resolve")), "{seen:?}");
+        assert!(
+            !seen.iter().any(|url| url.contains("/users/99/tracks")),
+            "the cursor's id was not used: {seen:?}"
+        );
+        // When it is the same id, the page carries on, and the link is looked up once for the whole list.
+        let http = FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, USER_99),
+            Reply::Ok(200, None, TRACKS_LAST_PAGE),
+            Reply::Ok(200, None, TRACKS_LAST_PAGE),
+        ]);
+        let mut cloud = SoundCloud::new(http);
+        assert!(
+            cloud
+                .artist_tracks("https://soundcloud.com/BigArtist", Some(cursor))
+                .is_ok()
+        );
+        assert!(
+            cloud
+                .artist_tracks("https://soundcloud.com/bigartist", Some(cursor))
+                .is_ok()
+        );
+        let resolves = cloud
+            .http
+            .seen()
+            .iter()
+            .filter(|url| url.contains("/resolve"))
+            .count();
+        assert_eq!(resolves, 1, "the id SoundCloud gave is remembered");
         // A cursor made for an id is for that id's links too: it names no owner, so a link cannot take it over.
         let mut cloud = SoundCloud::new(FakeHttp::new(Vec::new()));
         let failure = cloud
@@ -2559,6 +2705,66 @@ mod tests {
         assert_eq!(page.tracks.len(), TRACKS_PAGE);
         assert_eq!(page.next, None);
         assert!(page.incomplete);
+    }
+
+    #[test]
+    fn a_pointer_that_leads_back_to_an_earlier_page_is_caught_across_pages_and_a_retry_is_not_a_loop()
+     {
+        let page_of = |count: usize, from: usize, next: &str| -> &'static str {
+            let items: Vec<String> = (0..count)
+                .map(|n| {
+                    format!(
+                        r#"{{"id":{id},"title":"Track {n}","duration":100000,"user":{{"username":"BigArtist"}},"permalink_url":"https://soundcloud.com/bigartist/track-{id}"}}"#,
+                        id = from + n
+                    )
+                })
+                .collect();
+            Box::leak(
+                format!(
+                    r#"{{"collection":[{}],"next_href":"https://api-v2.soundcloud.com/users/99/tracks?{next}"}}"#,
+                    items.join(",")
+                )
+                .into_boxed_str(),
+            )
+        };
+        let first = "limit=20&linked_partitioning=1";
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(
+                200,
+                None,
+                page_of(TRACKS_PAGE, 1000, "offset=a&limit=20&linked_partitioning=1"),
+            ),
+            // The second page's pointer goes back to the very first request.
+            Reply::Ok(200, None, page_of(1, 2000, first)),
+            // The same page asked for again, with a pointer that goes on.
+            Reply::Ok(
+                200,
+                None,
+                page_of(1, 2000, "offset=c&limit=20&linked_partitioning=1"),
+            ),
+            Reply::Ok(200, None, TRACKS_LAST_PAGE),
+        ]));
+        let one = cloud.artist_tracks("soundcloud:users:99", None).unwrap();
+        assert_eq!(one.tracks.len(), TRACKS_PAGE);
+        let cursor = one.next.clone().expect("a full page names the next");
+        assert_eq!(cursor, "99~~offset=a&limit=20&linked_partitioning=1");
+
+        let two = cloud
+            .artist_tracks("soundcloud:users:99", Some(&cursor))
+            .unwrap();
+        assert_eq!(two.tracks.len(), 1);
+        assert_eq!(two.next, None, "a loop over two pages is not followed");
+        assert!(two.incomplete, "and the end is not claimed");
+
+        // Asking for the page again (a retry) is not mistaken for the loop: what came after it is forgotten.
+        let retry = cloud
+            .artist_tracks("soundcloud:users:99", Some(&cursor))
+            .unwrap();
+        assert!(!retry.incomplete);
+        assert_eq!(retry.next, None);
+        assert_eq!(retry.tracks.len(), 2, "it went on to the last page");
     }
 
     #[test]
