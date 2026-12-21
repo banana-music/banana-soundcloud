@@ -63,6 +63,23 @@ fn run() -> Result<(), String> {
                 Ok(tracks) => AddonMessage::Results { id, tracks },
                 Err(failure) => failure.into_message(id),
             },
+            HostMessage::Artist { id, target } => match cloud.artist(&target) {
+                Ok((artist, tracks, collections)) => AddonMessage::Artist {
+                    id,
+                    artist,
+                    tracks,
+                    collections,
+                },
+                Err(failure) => failure.into_message(id),
+            },
+            HostMessage::Collection { id, target } => match cloud.collection(&target) {
+                Ok((collection, tracks)) => AddonMessage::Collection {
+                    id,
+                    collection,
+                    tracks,
+                },
+                Err(failure) => failure.into_message(id),
+            },
         };
         send(&mut writer, &answer)?;
     }

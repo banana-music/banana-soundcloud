@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve"],"name":"SoundCloud (unofficial)"}"#;
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse"],"name":"SoundCloud (unofficial)"}"#;
 
 fn start() -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-soundcloud"))

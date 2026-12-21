@@ -76,4 +76,4 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if (-not (Test-Path dist/banana-addon.json.sig)) { throw 'banana-addon.json.sig was not written' }
           if ((Get-Item dist/banana-addon.json.sig).Length -ne 64) { throw 'banana-addon.json.sig must be 64 raw bytes' }
-          gh release create "${{ github.ref_name }}" --draft dist/bin/banana-soundcloud.exe dist/addon.json dist/banana-addon.json dist/banana-addon.json.sig --title "Banana SoundCloud add-on ${{ github.ref_name }}" --notes "Unofficial SoundCloud add-on for Banana. Search and link resolve only; playback stays in SoundCloud's Widget. See the README for details and the disclaimer."
+          gh release create "${{ github.ref_name }}" --draft dist/bin/banana-soundcloud.exe dist/addon.json dist/banana-addon.json dist/banana-addon.json.sig --title "Banana SoundCloud add-on ${{ github.ref_name }}" --notes "Unofficial SoundCloud add-on for Banana. Search, link resolve, and public artist/album/playlist browsing; playback stays in SoundCloud's Widget. See the README for details and the disclaimer."

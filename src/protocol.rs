@@ -15,12 +15,14 @@ pub const MAX_TO_ADDON: usize = 64 * 1024;
 pub const MAX_FROM_ADDON: usize = 1024 * 1024;
 /// The most tracks one answer may hold.
 pub const MAX_TRACKS: usize = 50;
+/// The most collections one artist answer may hold.
+pub const MAX_COLLECTIONS: usize = 50;
 /// A search query, trimmed, in bytes.
 pub const MAX_QUERY_BYTES: usize = 120;
-/// A pasted URL, in bytes.
+/// A pasted URL or browse reference, in bytes.
 pub const MAX_URL_BYTES: usize = 500;
 /// The capabilities this add-on declares, in the order the hello frame lists them.
-pub const CAPABILITIES: [&str; 2] = ["search", "resolve"];
+pub const CAPABILITIES: [&str; 3] = ["search", "resolve", "browse"];
 
 /// Banana to the add-on.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -31,9 +33,28 @@ pub const CAPABILITIES: [&str; 2] = ["search", "resolve"];
     deny_unknown_fields
 )]
 pub enum HostMessage {
-    Hello { protocol: u32, banana: String },
-    Search { id: u32, query: String },
-    Resolve { id: u32, url: String },
+    Hello {
+        protocol: u32,
+        banana: String,
+    },
+    Search {
+        id: u32,
+        query: String,
+    },
+    Resolve {
+        id: u32,
+        url: String,
+    },
+    Artist {
+        id: u32,
+        #[serde(rename = "ref")]
+        target: String,
+    },
+    Collection {
+        id: u32,
+        #[serde(rename = "ref")]
+        target: String,
+    },
     Shutdown,
 }
 
@@ -53,6 +74,77 @@ pub struct Track {
     pub artwork_url: Option<String>,
 }
 
+/// Public profile metadata for an artist (SoundCloud user).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+    pub permalink: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followers_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+}
+
+/// What kind of collection a SoundCloud set represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CollectionKind {
+    Album,
+    Ep,
+    Single,
+    Playlist,
+}
+
+/// Summary of an album or playlist listed on an artist page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionSummary {
+    pub id: String,
+    pub title: String,
+    pub kind: CollectionKind,
+    pub artist: String,
+    pub permalink: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_year: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_count: Option<u32>,
+}
+
+/// Metadata for a SoundCloud album or playlist page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Collection {
+    pub id: String,
+    pub title: String,
+    pub kind: CollectionKind,
+    pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_permalink: Option<String>,
+    pub permalink: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_year: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_count: Option<u32>,
+}
+
 /// The add-on to Banana.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -70,6 +162,17 @@ pub enum AddonMessage {
     },
     Results {
         id: u32,
+        tracks: Vec<Track>,
+    },
+    Artist {
+        id: u32,
+        artist: Artist,
+        tracks: Vec<Track>,
+        collections: Vec<CollectionSummary>,
+    },
+    Collection {
+        id: u32,
+        collection: Collection,
         tracks: Vec<Track>,
     },
     Error {
@@ -107,6 +210,12 @@ impl AddonMessage {
                     && name.as_ref().is_none_or(|n| n.chars().count() <= 60)
             }
             Self::Results { tracks, .. } => tracks.len() <= MAX_TRACKS,
+            Self::Artist {
+                tracks,
+                collections,
+                ..
+            } => tracks.len() <= MAX_TRACKS && collections.len() <= MAX_COLLECTIONS,
+            Self::Collection { tracks, .. } => tracks.len() <= MAX_TRACKS,
             Self::Error { .. } => true,
         }
     }
@@ -132,6 +241,8 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("hello") => &["type", "protocol", "banana"],
         Some("search") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
+        Some("artist") => &["type", "id", "ref"],
+        Some("collection") => &["type", "id", "ref"],
         Some("shutdown") => &["type"],
         _ => return Err(FrameError::Malformed),
     };
@@ -303,7 +414,7 @@ mod tests {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             name: Some("SoundCloud (unofficial)".into()),
         };
-        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve"],"name":"SoundCloud (unofficial)"}"#;
+        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse"],"name":"SoundCloud (unofficial)"}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
         assert_eq!(decode_addon(expected_body.as_bytes()).unwrap(), message);
         // Name is optional.
@@ -490,5 +601,82 @@ mod tests {
         let mut reader = FrameReader::new(empty.as_slice(), MAX_TO_ADDON);
         let body = reader.next_frame().unwrap().unwrap();
         assert_eq!(decode_host(&body), Err(FrameError::Malformed));
+    }
+
+    #[test]
+    fn artist_and_collection_golden_frames_round_trip() {
+        let artist_req = r#"{"type":"artist","id":11,"ref":"https://soundcloud.com/uploader"}"#;
+        assert_eq!(
+            decode_host(artist_req.as_bytes()).unwrap(),
+            HostMessage::Artist {
+                id: 11,
+                target: "https://soundcloud.com/uploader".into()
+            }
+        );
+        let col_req =
+            r#"{"type":"collection","id":12,"ref":"https://soundcloud.com/uploader/sets/ep"}"#;
+        assert_eq!(
+            decode_host(col_req.as_bytes()).unwrap(),
+            HostMessage::Collection {
+                id: 12,
+                target: "https://soundcloud.com/uploader/sets/ep".into()
+            }
+        );
+        assert_eq!(
+            decode_host(br#"{"type":"artist","id":11,"ref":"x","extra":1}"#),
+            Err(FrameError::Malformed)
+        );
+        assert_eq!(
+            decode_host(br#"{"type":"collection","id":12,"ref":"x","extra":1}"#),
+            Err(FrameError::Malformed)
+        );
+
+        let artist_reply = AddonMessage::Artist {
+            id: 11,
+            artist: Artist {
+                id: "soundcloud:users:42".into(),
+                name: "Uploader".into(),
+                permalink: "https://soundcloud.com/uploader".into(),
+                avatar_url: Some("https://i1.sndcdn.com/avatars-1.jpg".into()),
+                description: Some("Bio".into()),
+                location: Some("Warsaw, PL".into()),
+                followers_count: Some(100),
+                track_count: Some(5),
+                playlist_count: Some(2),
+                verified: Some(false),
+            },
+            tracks: vec![],
+            collections: vec![CollectionSummary {
+                id: "soundcloud:playlists:7".into(),
+                title: "Night EP".into(),
+                kind: CollectionKind::Ep,
+                artist: "Uploader".into(),
+                permalink: "https://soundcloud.com/uploader/sets/night-ep".into(),
+                artwork_url: None,
+                release_year: Some("2025".into()),
+                track_count: Some(4),
+            }],
+        };
+        let frame = encode_frame(&artist_reply).unwrap();
+        assert_eq!(decode_addon(&frame[4..]).unwrap(), artist_reply);
+
+        let col_reply = AddonMessage::Collection {
+            id: 12,
+            collection: Collection {
+                id: "soundcloud:playlists:7".into(),
+                title: "Night EP".into(),
+                kind: CollectionKind::Ep,
+                artist: "Uploader".into(),
+                artist_permalink: Some("https://soundcloud.com/uploader".into()),
+                permalink: "https://soundcloud.com/uploader/sets/night-ep".into(),
+                artwork_url: Some("https://i1.sndcdn.com/artworks-1.jpg".into()),
+                description: None,
+                release_year: Some("2025".into()),
+                track_count: Some(1),
+            },
+            tracks: vec![],
+        };
+        let frame = encode_frame(&col_reply).unwrap();
+        assert_eq!(decode_addon(&frame[4..]).unwrap(), col_reply);
     }
 }
