@@ -39,11 +39,11 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
     assert_eq!(value["schema"], 1);
     assert_eq!(value["id"], "soundcloud-web");
     assert_eq!(value["name"], "SoundCloud (unofficial)");
-    assert_eq!(value["version"], "0.1.1");
+    assert_eq!(value["version"], "0.1.2");
     assert_eq!(value["kind"], "provider");
     assert_eq!(
         value["description"],
-        "Searches SoundCloud without an account."
+        "Searches and browses SoundCloud without an account."
     );
     assert_eq!(value["disclaimer"], DISCLAIMER);
     assert_eq!(
@@ -59,7 +59,7 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
     assert_eq!(provider["executable"], "bin/banana-soundcloud.exe");
     assert_eq!(
         provider["capabilities"],
-        serde_json::json!(["search", "resolve"])
+        serde_json::json!(["search", "resolve", "browse"])
     );
 }
 
@@ -109,11 +109,12 @@ fn manifest_text_and_paths_follow_the_host_limits() {
     );
     let capabilities = value["provider"]["capabilities"].as_array().unwrap();
     assert!(!capabilities.is_empty());
-    assert!(
-        capabilities
-            .iter()
-            .all(|c| { matches!(c.as_str(), Some("search" | "resolve" | "play" | "account")) })
-    );
+    assert!(capabilities.iter().all(|c| {
+        matches!(
+            c.as_str(),
+            Some("search" | "resolve" | "browse" | "play" | "account")
+        )
+    }));
 }
 
 #[test]

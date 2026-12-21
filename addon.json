@@ -2,14 +2,14 @@
   "schema": 1,
   "id": "soundcloud-web",
   "name": "SoundCloud (unofficial)",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "kind": "provider",
-  "description": "Searches SoundCloud without an account.",
+  "description": "Searches and browses SoundCloud without an account.",
   "disclaimer": "Unofficial. Use at your own risk.",
   "homepage": "https://github.com/banana-music/banana-soundcloud",
   "provider": {
     "source": "soundcloud",
     "executable": "bin/banana-soundcloud.exe",
-    "capabilities": ["search", "resolve"]
+    "capabilities": ["search", "resolve", "browse"]
   }
 }
