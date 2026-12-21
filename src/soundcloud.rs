@@ -2049,19 +2049,29 @@ pub struct AccountCheck {
     pub display: Option<String>,
 }
 
-/// Reads `GET https://api-v2.soundcloud.com/me` (the same endpoint SoundCloud's own web player uses with
-/// `Authorization: OAuth <oauth_token>`). A 200 with a username or permalink is signed in; 401 or 403 is signed out.
-pub fn parse_account_check(status: u16, body: &[u8]) -> AccountCheck {
-    let signed_out = AccountCheck {
-        signed_in: false,
-        display: None,
-    };
-    if status != 200 {
-        return signed_out;
+/// Reads the answer of `GET https://api-v2.soundcloud.com/me` (the endpoint SoundCloud's own web player uses with
+/// `Authorization: OAuth <oauth_token>`). Only 401 and 403 reject the session and mean signed out. A 200 with a
+/// username or permalink is signed in. Any other status, a rate limit, and a 200 whose body is not an account
+/// with a usable name are temporary failures, so the caller keeps the session and can retry later.
+pub fn parse_account_check(status: u16, body: &[u8]) -> Result<AccountCheck, Failure> {
+    let failed = || Failure::code(crate::protocol::ErrorCode::Failed);
+    match status {
+        401 | 403 => {
+            return Ok(AccountCheck {
+                signed_in: false,
+                display: None,
+            });
+        }
+        429 => {
+            return Err(Failure {
+                code: crate::protocol::ErrorCode::RateLimited,
+                retry_after_ms: None,
+            });
+        }
+        200 => {}
+        _ => return Err(failed()),
     }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return signed_out;
-    };
+    let value = serde_json::from_slice::<serde_json::Value>(body).map_err(|_| failed())?;
     let name = value
         .get("username")
         .and_then(serde_json::Value::as_str)
@@ -2074,15 +2084,19 @@ pub fn parse_account_check(status: u16, body: &[u8]) -> AccountCheck {
                 .take(60)
                 .collect::<String>()
         })
-        .filter(|name| !name.trim().is_empty());
-    let signed_in = display.is_some();
-    AccountCheck { signed_in, display }
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(failed)?;
+    Ok(AccountCheck {
+        signed_in: true,
+        display: Some(display),
+    })
 }
 
 /// Checks a SoundCloud web session token against `api-v2.soundcloud.com/me`. The token is sent only to that host, as
 /// the `oauth_token` cookie and an `Authorization: OAuth` header, on a request that never follows redirects. It is
-/// never logged, stored or cloned beyond the frame that delivered it. A rejected session answers signed out; 429,
-/// server errors and transport failures answer an error so the caller can keep the token and report what happened.
+/// never logged, stored or cloned beyond the frame that delivered it. Only a 401 or 403 from SoundCloud means the
+/// session is signed out; every other unexpected status, a rate limit, a timeout or a transport failure returns an
+/// error, so the caller keeps the token and can try again later.
 pub fn verify_web_session(
     token: &crate::protocol::AccountToken,
     timeout: std::time::Duration,
@@ -2118,15 +2132,8 @@ pub fn verify_web_session(
         .map_err(|_| offline())?;
     let status = response.status().as_u16();
     match status {
-        429 => {
-            return Err(Failure {
-                code: crate::protocol::ErrorCode::RateLimited,
-                retry_after_ms: None,
-            });
-        }
-        200..=299 => {}
-        300..=399 | 500..=599 => return Err(failed()),
-        _ => return Ok(parse_account_check(status, &[])),
+        200 | 401 | 403 | 429 => {}
+        _ => return Err(failed()),
     }
     let mut body = Vec::new();
     response
@@ -2138,40 +2145,58 @@ pub fn verify_web_session(
     if body.len() > 256 * 1024 {
         return Err(failed());
     }
-    Ok(parse_account_check(status, &body))
+    parse_account_check(status, &body)
 }
 
 #[cfg(test)]
 mod account_check_tests {
     use super::*;
+    use crate::protocol::ErrorCode;
 
     #[test]
     fn account_check_reads_the_display_name_and_trims_it() {
         let check =
-            parse_account_check(200, br#"{"id":1,"username":"  Nate  ","permalink":"nate"}"#);
+            parse_account_check(200, br#"{"id":1,"username":"  Nate  ","permalink":"nate"}"#)
+                .unwrap();
         assert!(check.signed_in);
         assert_eq!(check.display.as_deref(), Some("Nate"));
-        let fallback = parse_account_check(200, br#"{"permalink":"nate"}"#);
+        let fallback = parse_account_check(200, br#"{"permalink":"nate"}"#).unwrap();
+        assert!(fallback.signed_in);
         assert_eq!(fallback.display.as_deref(), Some("nate"));
         let long = parse_account_check(
             200,
             format!(r#"{{"username":"{}"}}"#, "n".repeat(80)).as_bytes(),
-        );
+        )
+        .unwrap();
         assert_eq!(long.display.as_ref().map(|d| d.chars().count()), Some(60));
     }
 
     #[test]
-    fn account_check_treats_rejections_failures_and_junk_as_signed_out() {
-        for (status, body) in [
-            (401, r#"{"error":"unauthorized"}"#.as_bytes()),
-            (403, b""),
-            (500, b"oops"),
-            (200, b"not json"),
-            (200, b"{}"),
-        ] {
-            let check = parse_account_check(status, body);
+    fn only_unauthorized_and_forbidden_mean_signed_out() {
+        for status in [401, 403] {
+            let check = parse_account_check(status, br#"{"error":"nope"}"#).unwrap();
             assert!(!check.signed_in, "{status}");
             assert_eq!(check.display, None, "{status}");
         }
+    }
+
+    #[test]
+    fn other_failures_and_junk_are_temporary_errors() {
+        for status in [404, 400, 418, 302, 500, 502, 503] {
+            let error = parse_account_check(status, b"").unwrap_err();
+            assert_eq!(error.code, ErrorCode::Failed, "{status}");
+        }
+        for body in [
+            &b"not json"[..],
+            b"",
+            b"{}",
+            br#"{"username":"   "}"#,
+            br#"{"username":42}"#,
+        ] {
+            let error = parse_account_check(200, body).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Failed);
+        }
+        let limited = parse_account_check(429, b"").unwrap_err();
+        assert_eq!(limited.code, ErrorCode::RateLimited);
     }
 }

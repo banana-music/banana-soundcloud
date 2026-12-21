@@ -100,7 +100,8 @@ fn run() -> Result<(), String> {
                     answer
                 }
             },
-            // The token is checked against api-v2.soundcloud.com/me and dropped when this arm ends; it is never kept.
+            // The token is checked against api-v2.soundcloud.com/me and kept for the run only when SoundCloud
+            // confirms it. A rejected session answers signed out; any other failure keeps the session as it was.
             HostMessage::AccountToken { id, token } => {
                 match verify_web_session(&token, std::time::Duration::from_secs(10)) {
                     Ok(check) if check.signed_in => {
