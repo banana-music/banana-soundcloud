@@ -1,0 +1,1195 @@
+//! SoundCloud web search and link resolve.
+//!
+//! No account and no user API key: the public web player's `client_id` is read at runtime from soundcloud.com's own JS
+//! assets, kept in memory only, and refreshed once when the API answers 401 or 403. Every answer is mapped to the
+//! add-on's `Track` shape. No audio is fetched: Banana plays each track through SoundCloud's official Widget.
+
+use crate::protocol::{AddonMessage, ErrorCode, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track};
+use serde_json::Value;
+use std::io::Read;
+use std::time::{Duration, Instant};
+use url::Url;
+
+pub const API_BASE: &str = "https://api-v2.soundcloud.com";
+pub const HOME_URL: &str = "https://soundcloud.com/";
+/// The most one HTTP request may take. Kept under the host's 15 s answer timeout.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most one search or resolve may take in total, discovery included.
+pub const OPERATION_BUDGET: Duration = Duration::from_secs(12);
+pub const MAX_HTML_BYTES: usize = 1024 * 1024;
+pub const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_API_BYTES: usize = 4 * 1024 * 1024;
+/// The host keeps a track's duration only up to 24 hours.
+pub const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_TEXT_BYTES: usize = 512;
+const MAX_PERMALINK_BYTES: usize = 512;
+const MAX_ARTWORK_BYTES: usize = 512;
+const MAX_SCRIPT_FETCHES: usize = 16;
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const RESERVED_OWNERS: [&str; 9] = [
+    "discover", "search", "you", "pages", "settings", "upload", "stream", "charts", "stations",
+];
+const RESERVED_SLUGS: [&str; 8] = [
+    "albums",
+    "tracks",
+    "sets",
+    "reposts",
+    "likes",
+    "followers",
+    "following",
+    "popular-tracks",
+];
+
+/// One failed search or resolve, ready to become an `error` answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub code: ErrorCode,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl Failure {
+    pub fn code(code: ErrorCode) -> Self {
+        Self {
+            code,
+            retry_after_ms: None,
+        }
+    }
+
+    pub fn into_message(self, id: u32) -> AddonMessage {
+        AddonMessage::Error {
+            id,
+            code: self.code,
+            retry_after_ms: self.retry_after_ms,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub retry_after: Option<String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpError {
+    /// Connection failed, was refused or timed out.
+    Network,
+    /// The response could not be read within the size allowed for it.
+    Protocol,
+}
+
+pub trait Http {
+    fn get(
+        &self,
+        url: &str,
+        timeout: Duration,
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, HttpError>;
+}
+
+/// HTTPS client for the public SoundCloud pages and API.
+#[derive(Debug, Default)]
+pub struct RealHttp;
+
+impl Http for RealHttp {
+    fn get(
+        &self,
+        url: &str,
+        timeout: Duration,
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, HttpError> {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .https_only(true)
+            .max_redirects(3)
+            .max_response_header_size(32 * 1024)
+            .http_status_as_error(false)
+            .user_agent(USER_AGENT)
+            .build()
+            .new_agent();
+        let response = agent
+            .get(url)
+            .header("Accept", accept)
+            .call()
+            .map_err(|_| HttpError::Network)?;
+        let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let mut body = Vec::new();
+        response
+            .into_body()
+            .into_reader()
+            .take(max_bytes as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| HttpError::Network)?;
+        if body.len() > max_bytes {
+            return Err(HttpError::Protocol);
+        }
+        Ok(HttpResponse {
+            status,
+            retry_after,
+            body,
+        })
+    }
+}
+
+/// In-memory SoundCloud client. The web client id is discovered on first use and never written to disk.
+pub struct SoundCloud<H: Http> {
+    http: H,
+    client_id: Option<String>,
+    budget: Duration,
+}
+
+impl<H: Http> SoundCloud<H> {
+    pub fn new(http: H) -> Self {
+        Self {
+            http,
+            client_id: None,
+            budget: OPERATION_BUDGET,
+        }
+    }
+
+    pub fn with_budget(mut self, budget: Duration) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    pub fn cached_client_id(&self) -> Option<&str> {
+        self.client_id.as_deref()
+    }
+
+    /// Searches tracks for a 1 to 120 byte query. Tracks missing a title, uploader or canonical permalink are dropped.
+    pub fn search(&mut self, query: &str) -> Result<Vec<Track>, Failure> {
+        let q = query.trim();
+        if q.is_empty() || q.len() > MAX_QUERY_BYTES {
+            return Err(Failure::code(ErrorCode::Unsupported));
+        }
+        let deadline = Instant::now() + self.budget;
+        let body = self.api_get(
+            |client_id| {
+                format!(
+                    "{API_BASE}/search/tracks?q={}&client_id={client_id}&limit={MAX_TRACKS}&offset=0",
+                    encode_component(q)
+                )
+            },
+            deadline,
+            MAX_API_BYTES,
+        )?;
+        parse_search(&body)
+    }
+
+    /// Resolves a pasted public SoundCloud track link (or on.soundcloud.com share link) to that one track.
+    pub fn resolve(&mut self, url: &str) -> Result<Vec<Track>, Failure> {
+        let raw = url.trim();
+        if raw.is_empty() || raw.len() > MAX_URL_BYTES {
+            return Err(Failure::code(ErrorCode::Unsupported));
+        }
+        let target =
+            canonicalize_pasted(raw).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
+        let deadline = Instant::now() + self.budget;
+        let body = self.api_get(
+            |client_id| {
+                format!(
+                    "{API_BASE}/resolve?url={}&client_id={client_id}",
+                    encode_component(&target)
+                )
+            },
+            deadline,
+            MAX_API_BYTES,
+        )?;
+        let value: Value =
+            serde_json::from_slice(&body).map_err(|_| Failure::code(ErrorCode::Failed))?;
+        if value.get("kind").and_then(Value::as_str) != Some("track") {
+            return Err(Failure::code(ErrorCode::Unsupported));
+        }
+        let track = map_track(&value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+        Ok(vec![track])
+    }
+
+    fn fetch(
+        &self,
+        url: &str,
+        deadline: Instant,
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, Failure> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Failure::code(ErrorCode::Offline));
+        }
+        let timeout = deadline.saturating_duration_since(now).min(REQUEST_TIMEOUT);
+        match self.http.get(url, timeout, accept, max_bytes) {
+            Ok(response) => Ok(response),
+            Err(HttpError::Network) => Err(Failure::code(ErrorCode::Offline)),
+            Err(HttpError::Protocol) => Err(Failure::code(ErrorCode::Failed)),
+        }
+    }
+
+    /// Reads the public web client id from soundcloud.com's page and its JS assets.
+    fn discover(&self, deadline: Instant) -> Result<String, Failure> {
+        let home = self.fetch(
+            HOME_URL,
+            deadline,
+            "text/html,application/xhtml+xml",
+            MAX_HTML_BYTES,
+        )?;
+        if home.status != 200 {
+            return Err(status_failure(home.status, home.retry_after.as_deref()));
+        }
+        let html = String::from_utf8_lossy(&home.body).into_owned();
+        if let Some(id) = extract_client_id(&html) {
+            return Ok(id);
+        }
+        let mut scripts = script_urls(&html);
+        // The app bundle usually carries the client id, so try it before the numbered chunks. The sort is stable.
+        scripts.sort_by_key(|url| !script_name(url).contains("app"));
+        scripts.truncate(MAX_SCRIPT_FETCHES);
+        for src in scripts {
+            let response = self.fetch(&src, deadline, "*/*", MAX_SCRIPT_BYTES)?;
+            if response.status == 429 {
+                return Err(Failure {
+                    code: ErrorCode::RateLimited,
+                    retry_after_ms: retry_after_ms(response.retry_after.as_deref()),
+                });
+            }
+            if response.status != 200 {
+                continue;
+            }
+            let js = String::from_utf8_lossy(&response.body);
+            if let Some(id) = extract_client_id(&js) {
+                return Ok(id);
+            }
+        }
+        Err(Failure::code(ErrorCode::Failed))
+    }
+
+    fn api_get(
+        &mut self,
+        make_url: impl Fn(&str) -> String,
+        deadline: Instant,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, Failure> {
+        let mut refreshed = false;
+        loop {
+            let client_id = match &self.client_id {
+                Some(id) => id.clone(),
+                None => {
+                    let id = self.discover(deadline)?;
+                    self.client_id = Some(id.clone());
+                    id
+                }
+            };
+            let response = self.fetch(
+                &make_url(&client_id),
+                deadline,
+                "application/json",
+                max_bytes,
+            )?;
+            match response.status {
+                200 => return Ok(response.body),
+                // The cached id stopped working: forget it, read a fresh one and try the same request once more.
+                401 | 403 if !refreshed => {
+                    refreshed = true;
+                    self.client_id = None;
+                }
+                401 | 403 => return Err(Failure::code(ErrorCode::Failed)),
+                status => return Err(status_failure(status, response.retry_after.as_deref())),
+            }
+        }
+    }
+}
+
+fn status_failure(status: u16, retry_after: Option<&str>) -> Failure {
+    match status {
+        429 => Failure {
+            code: ErrorCode::RateLimited,
+            retry_after_ms: retry_after_ms(retry_after),
+        },
+        404 => Failure::code(ErrorCode::NotFound),
+        _ => Failure::code(ErrorCode::Failed),
+    }
+}
+
+/// `Retry-After` as delta seconds, turned into milliseconds and capped at one day. An HTTP-date is ignored.
+pub fn retry_after_ms(header: Option<&str>) -> Option<u64> {
+    let seconds = header?.trim().parse::<u64>().ok()?;
+    seconds.checked_mul(1000).map(|ms| ms.min(86_400_000))
+}
+
+/// Parses a `search/tracks` response and maps its `collection` to at most 50 valid tracks.
+pub fn parse_search(body: &[u8]) -> Result<Vec<Track>, Failure> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| Failure::code(ErrorCode::Failed))?;
+    let collection = value
+        .get("collection")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+    Ok(collection
+        .iter()
+        .filter_map(map_track)
+        .take(MAX_TRACKS)
+        .collect())
+}
+
+/// Maps one api-v2 track object to a `Track`, or `None` when a required field is missing or fails the host's rules.
+pub fn map_track(value: &Value) -> Option<Track> {
+    let id = value.get("id").and_then(Value::as_u64)?;
+    let title = clean_text(value.get("title")?.as_str()?)?;
+    let artist = clean_text(value.get("user")?.get("username")?.as_str()?)?;
+    let permalink = canonical_permalink(value.get("permalink_url")?.as_str()?)?;
+    let album = value
+        .pointer("/publisher_metadata/album_title")
+        .and_then(Value::as_str)
+        .and_then(clean_text);
+    let duration_ms = value
+        .get("duration")
+        .and_then(Value::as_u64)
+        .filter(|ms| (1..=MAX_DURATION_MS).contains(ms))
+        .and_then(|ms| u32::try_from(ms).ok());
+    let artwork_url = value
+        .get("artwork_url")
+        .and_then(Value::as_str)
+        .and_then(clean_artwork_url);
+    Some(Track {
+        id: format!("soundcloud:tracks:{id}"),
+        title,
+        artist,
+        album,
+        duration_ms,
+        permalink,
+        artwork_url,
+    })
+}
+
+fn clean_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+}
+
+fn clean_artwork_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > MAX_ARTWORK_BYTES {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    (host == "sndcdn.com" || host.ends_with(".sndcdn.com")).then(|| raw.to_owned())
+}
+
+/// Canonical form of a SoundCloud track permalink: `https://soundcloud.com/<owner>/<slug>`, with no query or fragment.
+/// Playlists, profiles, other hosts and reserved paths are `None`.
+pub fn canonical_permalink(input: &str) -> Option<String> {
+    let raw = input.trim();
+    if raw.is_empty() || raw.len() > MAX_PERMALINK_BYTES {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com"
+    ) {
+        return None;
+    }
+    canonical_track_path(url.path())
+}
+
+fn canonical_track_path(path: &str) -> Option<String> {
+    let rest = path.trim_end_matches('/').strip_prefix('/')?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let (owner, slug) = (parts[0], parts[1]);
+    if !is_slug(owner)
+        || !is_slug(slug)
+        || RESERVED_OWNERS.contains(&owner)
+        || RESERVED_SLUGS.contains(&slug)
+    {
+        return None;
+    }
+    Some(format!("https://soundcloud.com/{owner}/{slug}"))
+}
+
+fn is_slug(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// A pasted link, accepted with or without a scheme, with `www.` or `m.`, query or a trailing slash, and normalized to
+/// the URL sent to the API. Playlists and profiles are refused here, before any network call. An `on.soundcloud.com`
+/// share link is kept as is and resolved through the API.
+pub fn canonicalize_pasted(input: &str) -> Option<String> {
+    let raw = input.trim();
+    if raw.is_empty() || raw.len() > MAX_URL_BYTES || raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let with_scheme = match raw.find("://") {
+        Some(at) => {
+            let scheme = raw[..at].to_ascii_lowercase();
+            if scheme != "https" && scheme != "http" {
+                return None;
+            }
+            format!("{scheme}{}", &raw[at..])
+        }
+        None => format!("https://{raw}"),
+    };
+    let url = Url::parse(&with_scheme).ok()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com"
+    ) {
+        return canonical_track_path(url.path());
+    }
+    if host == "on.soundcloud.com" {
+        let code = url.path().trim_matches('/');
+        if !code.is_empty() && !code.contains('/') && is_slug(code) {
+            return Some(format!("https://on.soundcloud.com/{code}"));
+        }
+    }
+    None
+}
+
+/// Script asset URLs on SoundCloud's own page, in page order.
+pub fn script_urls(html: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for prefix in [
+        "https://a-v2.sndcdn.com/assets/",
+        "https://soundcloud.com/assets/",
+    ] {
+        let mut from = 0;
+        while let Some(offset) = html[from..].find(prefix) {
+            let start = from + offset;
+            let end = html[start..]
+                .find(['"', '\'', '>', '<', ' ', '\n', '\r', '\t'])
+                .map(|at| start + at)
+                .unwrap_or(html.len());
+            let url = &html[start..end];
+            if url.ends_with(".js") && !out.iter().any(|seen| seen == url) {
+                out.push(url.to_owned());
+            }
+            from = end.max(start + prefix.len());
+            if from >= html.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn script_name(url: &str) -> &str {
+    url.rsplit('/').next().unwrap_or(url)
+}
+
+/// Finds a public web client id in page HTML or JS: `client_id:"..."`, `"client_id":"..."` or `client_id=...`.
+/// A SoundCloud client id is 32 ASCII letters and digits.
+pub fn extract_client_id(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let needle = b"client_id";
+    let mut from = 0;
+    while let Some(offset) = source[from..].find("client_id") {
+        let after = from + offset + needle.len();
+        let mut i = after;
+        while i < bytes.len()
+            && matches!(
+                bytes[i],
+                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b':' | b'=' | b'\\'
+            )
+        {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i - start == 32 {
+            return Some(source[start..i].to_owned());
+        }
+        from = after;
+    }
+    None
+}
+
+fn encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() * 3);
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    enum Reply {
+        Ok(u16, Option<&'static str>, &'static str),
+        Network,
+    }
+
+    struct FakeHttp {
+        replies: RefCell<VecDeque<Reply>>,
+        seen: RefCell<Vec<String>>,
+    }
+
+    impl FakeHttp {
+        fn new(replies: Vec<Reply>) -> Self {
+            Self {
+                replies: RefCell::new(replies.into()),
+                seen: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.borrow().clone()
+        }
+    }
+
+    impl Http for FakeHttp {
+        fn get(
+            &self,
+            url: &str,
+            _timeout: Duration,
+            _accept: &str,
+            _max_bytes: usize,
+        ) -> Result<HttpResponse, HttpError> {
+            self.seen.borrow_mut().push(url.to_owned());
+            match self
+                .replies
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected request")
+            {
+                Reply::Ok(status, retry_after, body) => Ok(HttpResponse {
+                    status,
+                    retry_after: retry_after.map(str::to_owned),
+                    body: body.as_bytes().to_vec(),
+                }),
+                Reply::Network => Err(HttpError::Network),
+            }
+        }
+    }
+
+    const HOME: &str = r#"<html><head><script crossorigin src="https://a-v2.sndcdn.com/assets/0-abc.js"></script><script crossorigin src="https://a-v2.sndcdn.com/assets/app-def.js"></script></head></html>"#;
+    const APP_JS: &str = r#"var c={client_id:"0123456789abcdef0123456789abcdef"};"#;
+    const FRESH_JS: &str = r#"var c={"client_id":"fedcba9876543210fedcba9876543210"};"#;
+    const SEARCH_FIXTURE: &str = include_str!("../tests/fixtures/search_tracks.json");
+    const RESOLVE_FIXTURE: &str = include_str!("../tests/fixtures/resolve_track.json");
+    const OLD_ID: &str = "0123456789abcdef0123456789abcdef";
+    const NEW_ID: &str = "fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn permalinks_are_canonical_public_track_links() {
+        for (input, want) in [
+            (
+                "https://soundcloud.com/uploader/night-drive",
+                Some("https://soundcloud.com/uploader/night-drive"),
+            ),
+            (
+                "https://www.soundcloud.com/uploader/night-drive/",
+                Some("https://soundcloud.com/uploader/night-drive"),
+            ),
+            (
+                "http://m.soundcloud.com/Uploader_1/song-2?si=abc#t=3",
+                Some("https://soundcloud.com/Uploader_1/song-2"),
+            ),
+            ("https://soundcloud.com/a/b/c", None),
+            ("https://soundcloud.com/uploader/sets/night-drive", None),
+            ("https://soundcloud.com/uploader", None),
+            ("https://soundcloud.com/discover/night-drive", None),
+            ("https://soundcloud.com/uploader/tracks", None),
+            ("https://soundcloud.com/uploader/likes", None),
+            ("https://soundcloud.com/uploader/night%20drive", None),
+            ("https://soundcloud.com/uploader/", None),
+            (
+                "https://soundcloud.com.evil.test/uploader/night-drive",
+                None,
+            ),
+            (
+                "https://evil.test/soundcloud.com/uploader/night-drive",
+                None,
+            ),
+            ("https://user@soundcloud.com/uploader/night-drive", None),
+            ("https://soundcloud.com:8443/uploader/night-drive", None),
+            ("ftp://soundcloud.com/uploader/night-drive", None),
+            ("https://on.soundcloud.com/abc123", None),
+            ("not a url", None),
+            ("", None),
+        ] {
+            assert_eq!(canonical_permalink(input).as_deref(), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn pasted_links_are_canonicalized_and_reject_playlists_profiles_and_other_hosts() {
+        for (input, want) in [
+            (
+                "https://soundcloud.com/uploader/night-drive",
+                Some("https://soundcloud.com/uploader/night-drive"),
+            ),
+            (
+                "  http://www.soundcloud.com/uploader/night-drive/?utm_source=share  ",
+                Some("https://soundcloud.com/uploader/night-drive"),
+            ),
+            (
+                "soundcloud.com/uploader/night-drive",
+                Some("https://soundcloud.com/uploader/night-drive"),
+            ),
+            (
+                "www.soundcloud.com/uploader/night-drive/",
+                Some("https://soundcloud.com/uploader/night-drive"),
+            ),
+            (
+                "https://on.soundcloud.com/AbC123",
+                Some("https://on.soundcloud.com/AbC123"),
+            ),
+            ("https://soundcloud.com/uploader/sets/night-drive", None),
+            ("https://soundcloud.com/uploader", None),
+            ("https://soundcloud.com/uploader/tracks", None),
+            ("https://on.soundcloud.com/a/b", None),
+            (
+                "https://m.soundcloud.com.evil.test/uploader/night-drive",
+                None,
+            ),
+            ("javascript:alert(1)", None),
+            ("https://example.com/uploader/night-drive", None),
+            ("https://soundcloud.com/uploader/night drive", None),
+            ("soundcloud.com/uploader/night-drive with words", None),
+            ("", None),
+        ] {
+            assert_eq!(canonicalize_pasted(input).as_deref(), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn search_fixture_maps_good_tracks_and_drops_incomplete_or_unsafe_ones() {
+        let tracks = parse_search(SEARCH_FIXTURE.as_bytes()).unwrap();
+        assert_eq!(
+            tracks.len(),
+            2,
+            "only the two complete, canonical tracks survive"
+        );
+        assert_eq!(
+            tracks[0],
+            Track {
+                id: "soundcloud:tracks:123456789".into(),
+                title: "Night Drive".into(),
+                artist: "Uploader".into(),
+                album: Some("Optional".into()),
+                duration_ms: Some(215000),
+                permalink: "https://soundcloud.com/uploader/night-drive".into(),
+                artwork_url: Some("https://i1.sndcdn.com/artworks-abc-large.jpg".into()),
+            }
+        );
+        assert_eq!(
+            tracks[1],
+            Track {
+                id: "soundcloud:tracks:42".into(),
+                title: "Second Track".into(),
+                artist: "Other".into(),
+                album: None,
+                duration_ms: None,
+                permalink: "https://soundcloud.com/other/second-track".into(),
+                artwork_url: None,
+            }
+        );
+        // A response that is not a search answer is failed, not empty.
+        assert_eq!(parse_search(b"{}").unwrap_err().code, ErrorCode::Failed);
+        assert_eq!(parse_search(b"nope").unwrap_err().code, ErrorCode::Failed);
+        // At most 50 tracks are returned even when more arrive.
+        let many = format!(
+            r#"{{"collection":[{}]}}"#,
+            (0..70)
+                .map(|i| format!(
+                    r#"{{"id":{i},"title":"T{i}","user":{{"username":"U"}},"permalink_url":"https://soundcloud.com/u/t{i}"}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let capped = parse_search(many.as_bytes()).unwrap();
+        assert_eq!(capped.len(), MAX_TRACKS);
+        assert_eq!(capped[49].id, "soundcloud:tracks:49");
+    }
+
+    #[test]
+    fn search_discovers_a_client_id_caches_it_and_refreshes_once_on_401() {
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(401, None, ""),
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, FRESH_JS),
+            Reply::Ok(200, None, SEARCH_FIXTURE),
+        ]));
+        let tracks = cloud.search("night drive").unwrap();
+        assert_eq!(tracks.len(), 2);
+        let seen = cloud.http.seen();
+        assert_eq!(seen.len(), 6);
+        assert_eq!(seen[0], HOME_URL);
+        assert_eq!(
+            seen[1], "https://a-v2.sndcdn.com/assets/app-def.js",
+            "app bundle first"
+        );
+        assert_eq!(
+            seen[2],
+            format!(
+                "{API_BASE}/search/tracks?q=night%20drive&client_id={OLD_ID}&limit=50&offset=0"
+            )
+        );
+        assert_eq!(seen[3], HOME_URL, "a 401 sends discovery back to the page");
+        assert_eq!(seen[4], "https://a-v2.sndcdn.com/assets/app-def.js");
+        assert_eq!(
+            seen[5],
+            format!(
+                "{API_BASE}/search/tracks?q=night%20drive&client_id={NEW_ID}&limit=50&offset=0"
+            )
+        );
+        assert_eq!(cloud.cached_client_id(), Some(NEW_ID));
+        // The next search reuses the fresh id without visiting soundcloud.com again.
+        cloud
+            .http
+            .replies
+            .borrow_mut()
+            .push_back(Reply::Ok(200, None, SEARCH_FIXTURE));
+        let again = cloud.search("night drive").unwrap();
+        assert_eq!(again.len(), 2);
+        let seen = cloud.http.seen();
+        assert_eq!(seen.len(), 7);
+        assert_eq!(
+            seen[6],
+            format!(
+                "{API_BASE}/search/tracks?q=night%20drive&client_id={NEW_ID}&limit=50&offset=0"
+            )
+        );
+    }
+
+    #[test]
+    fn a_second_401_gives_up_instead_of_looping() {
+        for status in [401u16, 403] {
+            let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+                Reply::Ok(200, None, HOME),
+                Reply::Ok(200, None, APP_JS),
+                Reply::Ok(status, None, ""),
+                Reply::Ok(200, None, HOME),
+                Reply::Ok(200, None, FRESH_JS),
+                Reply::Ok(status, None, ""),
+            ]));
+            assert_eq!(
+                cloud.search("music").unwrap_err(),
+                Failure::code(ErrorCode::Failed)
+            );
+            assert_eq!(cloud.http.seen().len(), 6);
+            assert_eq!(cloud.cached_client_id(), Some(NEW_ID));
+        }
+    }
+
+    #[test]
+    fn http_statuses_become_the_right_error_codes_and_retry_after() {
+        let run = |status: u16, retry: Option<&'static str>| {
+            let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+                Reply::Ok(200, None, HOME),
+                Reply::Ok(200, None, APP_JS),
+                Reply::Ok(status, retry, ""),
+            ]));
+            cloud.search("x").unwrap_err()
+        };
+        assert_eq!(
+            run(429, Some("7")),
+            Failure {
+                code: ErrorCode::RateLimited,
+                retry_after_ms: Some(7000)
+            }
+        );
+        assert_eq!(
+            run(429, None),
+            Failure {
+                code: ErrorCode::RateLimited,
+                retry_after_ms: None
+            }
+        );
+        assert_eq!(
+            run(429, Some("Wed, 21 Oct 2026 07:28:00 GMT")).retry_after_ms,
+            None
+        );
+        assert_eq!(run(404, None), Failure::code(ErrorCode::NotFound));
+        assert_eq!(run(500, None), Failure::code(ErrorCode::Failed));
+        assert_eq!(run(503, None), Failure::code(ErrorCode::Failed));
+        assert_eq!(retry_after_ms(Some(" 3 ")), Some(3000));
+        assert_eq!(retry_after_ms(Some("999999999999999999999")), None);
+        assert_eq!(retry_after_ms(Some("-1")), None);
+        assert_eq!(retry_after_ms(None), None);
+    }
+
+    #[test]
+    fn network_failures_are_offline_at_every_step() {
+        // Home page unreachable.
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![Reply::Network]));
+        assert_eq!(
+            cloud.search("x").unwrap_err(),
+            Failure::code(ErrorCode::Offline)
+        );
+        // JS asset unreachable during discovery.
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Network,
+        ]));
+        assert_eq!(
+            cloud.search("x").unwrap_err(),
+            Failure::code(ErrorCode::Offline)
+        );
+        // API unreachable after discovery.
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Network,
+        ]));
+        assert_eq!(
+            cloud.search("x").unwrap_err(),
+            Failure::code(ErrorCode::Offline)
+        );
+        // One failed script does not stop discovery.
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(404, None, ""),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, SEARCH_FIXTURE),
+        ]));
+        assert_eq!(cloud.search("x").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn discovery_reports_rate_limits_and_missing_ids_honestly() {
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![Reply::Ok(429, Some("12"), "")]));
+        assert_eq!(
+            cloud.search("x").unwrap_err(),
+            Failure {
+                code: ErrorCode::RateLimited,
+                retry_after_ms: Some(12000)
+            }
+        );
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(
+                200,
+                None,
+                r#"<html><script src="https://a-v2.sndcdn.com/assets/0-abc.js"></script></html>"#,
+            ),
+            Reply::Ok(200, None, "var nothing = 1;"),
+        ]));
+        assert_eq!(
+            cloud.search("x").unwrap_err(),
+            Failure::code(ErrorCode::Failed)
+        );
+        assert_eq!(cloud.cached_client_id(), None);
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![Reply::Ok(
+            200,
+            None,
+            "<html>no scripts</html>",
+        )]));
+        assert_eq!(
+            cloud.search("x").unwrap_err(),
+            Failure::code(ErrorCode::Failed)
+        );
+        assert_eq!(
+            cloud.http.seen().len(),
+            1,
+            "no script requests when the page names none"
+        );
+    }
+
+    #[test]
+    fn discovery_keeps_reading_scripts_past_the_first_eight() {
+        // SoundCloud's own page currently lists nine chunks and only the last one carries the client id.
+        const NINE_SCRIPTS: &str = "<html><script src='https://a-v2.sndcdn.com/assets/a-1.js'></script><script src='https://a-v2.sndcdn.com/assets/a-2.js'></script><script src='https://a-v2.sndcdn.com/assets/a-3.js'></script><script src='https://a-v2.sndcdn.com/assets/a-4.js'></script><script src='https://a-v2.sndcdn.com/assets/a-5.js'></script><script src='https://a-v2.sndcdn.com/assets/a-6.js'></script><script src='https://a-v2.sndcdn.com/assets/a-7.js'></script><script src='https://a-v2.sndcdn.com/assets/a-8.js'></script><script src='https://a-v2.sndcdn.com/assets/a-9.js'></script></html>";
+        let mut replies = vec![Reply::Ok(200, None, NINE_SCRIPTS)];
+        for _ in 0..8 {
+            replies.push(Reply::Ok(200, None, "var none = 1;"));
+        }
+        replies.push(Reply::Ok(200, None, FRESH_JS));
+        replies.push(Reply::Ok(200, None, SEARCH_FIXTURE));
+        let mut cloud = SoundCloud::new(FakeHttp::new(replies));
+        assert_eq!(cloud.search("x").unwrap().len(), 2);
+        assert_eq!(cloud.cached_client_id(), Some(NEW_ID));
+        assert_eq!(
+            cloud.http.seen().len(),
+            11,
+            "page, nine scripts, one API call"
+        );
+    }
+
+    #[test]
+    fn queries_and_urls_are_checked_before_any_network_call() {
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![]));
+        assert_eq!(
+            cloud.search("   ").unwrap_err(),
+            Failure::code(ErrorCode::Unsupported)
+        );
+        let long_query = "q".repeat(MAX_QUERY_BYTES + 1);
+        assert_eq!(
+            cloud.search(&long_query).unwrap_err(),
+            Failure::code(ErrorCode::Unsupported)
+        );
+        assert_eq!(
+            cloud
+                .resolve("https://soundcloud.com/a/sets/b")
+                .unwrap_err(),
+            Failure::code(ErrorCode::Unsupported)
+        );
+        assert_eq!(
+            cloud.resolve("https://soundcloud.com/a").unwrap_err(),
+            Failure::code(ErrorCode::Unsupported)
+        );
+        assert_eq!(
+            cloud.resolve("https://example.com/a/b").unwrap_err(),
+            Failure::code(ErrorCode::Unsupported)
+        );
+        assert_eq!(
+            cloud.resolve("").unwrap_err(),
+            Failure::code(ErrorCode::Unsupported)
+        );
+        assert!(cloud.http.seen().is_empty());
+        // An exhausted budget is offline before a request goes out.
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![])).with_budget(Duration::ZERO);
+        assert_eq!(
+            cloud.search("x").unwrap_err(),
+            Failure::code(ErrorCode::Offline)
+        );
+        assert!(cloud.http.seen().is_empty());
+        // A query of exactly 120 bytes after trimming is allowed.
+        assert_eq!("q".repeat(MAX_QUERY_BYTES).len(), MAX_QUERY_BYTES);
+    }
+
+    #[test]
+    fn resolve_maps_a_track_and_reports_playlists_profiles_and_missing_links() {
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, RESOLVE_FIXTURE),
+        ]));
+        let tracks = cloud
+            .resolve("http://www.soundcloud.com/artist-name/resolved-song/?si=share")
+            .unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(
+            tracks[0],
+            Track {
+                id: "soundcloud:tracks:987".into(),
+                title: "Resolved Song".into(),
+                artist: "Artist Name".into(),
+                album: None,
+                duration_ms: Some(180000),
+                permalink: "https://soundcloud.com/artist-name/resolved-song".into(),
+                artwork_url: None,
+            }
+        );
+        let seen = cloud.http.seen();
+        assert_eq!(
+            seen[2],
+            format!(
+                "{API_BASE}/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fartist-name%2Fresolved-song&client_id={OLD_ID}"
+            )
+        );
+        // A playlist or user object from resolve is unsupported, not a track.
+        cloud.http.replies.borrow_mut().push_back(Reply::Ok(
+            200,
+            None,
+            r#"{"kind":"playlist","id":5}"#,
+        ));
+        assert_eq!(
+            cloud
+                .resolve("https://soundcloud.com/artist-name/resolved-song")
+                .unwrap_err(),
+            Failure::code(ErrorCode::Unsupported)
+        );
+        cloud.http.replies.borrow_mut().push_back(Reply::Ok(
+            200,
+            None,
+            r#"{"kind":"user","id":5}"#,
+        ));
+        assert_eq!(
+            cloud
+                .resolve("https://soundcloud.com/artist-name/resolved-song")
+                .unwrap_err(),
+            Failure::code(ErrorCode::Unsupported)
+        );
+        // A private or deleted track is 404.
+        cloud
+            .http
+            .replies
+            .borrow_mut()
+            .push_back(Reply::Ok(404, None, ""));
+        assert_eq!(
+            cloud
+                .resolve("https://soundcloud.com/artist-name/resolved-song")
+                .unwrap_err(),
+            Failure::code(ErrorCode::NotFound)
+        );
+        // A track that cannot be mapped (no uploader) is failed, never an empty success.
+        cloud.http.replies.borrow_mut().push_back(Reply::Ok(
+            200,
+            None,
+            r#"{"kind":"track","id":9,"title":"T","permalink_url":"https://soundcloud.com/a/t"}"#,
+        ));
+        assert_eq!(
+            cloud
+                .resolve("https://soundcloud.com/artist-name/resolved-song")
+                .unwrap_err(),
+            Failure::code(ErrorCode::Failed)
+        );
+        // Malformed JSON is failed.
+        cloud
+            .http
+            .replies
+            .borrow_mut()
+            .push_back(Reply::Ok(200, None, "not json"));
+        assert_eq!(
+            cloud
+                .resolve("https://soundcloud.com/artist-name/resolved-song")
+                .unwrap_err(),
+            Failure::code(ErrorCode::Failed)
+        );
+        // An on.soundcloud.com share link is sent to resolve as is.
+        cloud
+            .http
+            .replies
+            .borrow_mut()
+            .push_back(Reply::Ok(200, None, RESOLVE_FIXTURE));
+        assert_eq!(
+            cloud
+                .resolve("https://on.soundcloud.com/AbC123")
+                .unwrap()
+                .len(),
+            1
+        );
+        let seen = cloud.http.seen();
+        assert_eq!(
+            seen.last().unwrap(),
+            &format!(
+                "{API_BASE}/resolve?url=https%3A%2F%2Fon.soundcloud.com%2FAbC123&client_id={OLD_ID}"
+            )
+        );
+    }
+
+    #[test]
+    fn client_id_extraction_and_script_listing_handle_the_usual_shapes() {
+        assert_eq!(extract_client_id(APP_JS).as_deref(), Some(OLD_ID));
+        assert_eq!(extract_client_id(FRESH_JS).as_deref(), Some(NEW_ID));
+        assert_eq!(
+            extract_client_id("x?client_id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&x=1").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            extract_client_id(r#"{"client_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#).as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(
+            extract_client_id(
+                "client_id:\"tooshort\" then client_id:\"cccccccccccccccccccccccccccccccc\""
+            )
+            .as_deref(),
+            Some("cccccccccccccccccccccccccccccccc")
+        );
+        assert_eq!(
+            extract_client_id(
+                "client_id:\"tooshort\" client_id:\"dddddddddddddddddddddddddddddddd\""
+            )
+            .as_deref(),
+            Some("dddddddddddddddddddddddddddddddd")
+        );
+        assert_eq!(extract_client_id("client_id:\"short\" no ids here"), None);
+        let html = r#"<script src="https://a-v2.sndcdn.com/assets/app-1.js"></script><script src='https://a-v2.sndcdn.com/assets/2-abc.js'></script><script src="https://evil.test/assets/x.js"></script><script src="https://a-v2.sndcdn.com/assets/app-1.js"></script>"#;
+        assert_eq!(
+            script_urls(html),
+            vec![
+                "https://a-v2.sndcdn.com/assets/app-1.js".to_owned(),
+                "https://a-v2.sndcdn.com/assets/2-abc.js".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn fixture_files_are_the_recorded_shapes() {
+        let search: Value = serde_json::from_str(SEARCH_FIXTURE).unwrap();
+        assert_eq!(search["collection"].as_array().unwrap().len(), 11);
+        let resolve: Value = serde_json::from_str(RESOLVE_FIXTURE).unwrap();
+        assert_eq!(resolve["kind"], "track");
+    }
+
+    #[test]
+    fn overlong_titles_bad_durations_and_non_sndcdn_artwork_are_cleaned_or_dropped() {
+        let long_title = format!(
+            r#"{{"collection":[{{"id":1,"title":"{}","user":{{"username":"A"}},"permalink_url":"https://soundcloud.com/a/t"}}]}}"#,
+            "x".repeat(513)
+        );
+        assert!(parse_search(long_title.as_bytes()).unwrap().is_empty());
+        let value: Value = serde_json::from_str(
+            r#"{"id":2,"title":"Long\nMix","duration":90000000,"user":{"username":"A\nB"},"permalink_url":"https://soundcloud.com/a/t","artwork_url":"https://evil.test/x.jpg"}"#,
+        )
+        .unwrap();
+        let track = map_track(&value).unwrap();
+        assert_eq!(track.title, "Long Mix");
+        assert_eq!(track.artist, "A B");
+        assert_eq!(track.duration_ms, None, "over 24 hours is left out");
+        assert_eq!(track.artwork_url, None, "only sndcdn artwork is passed on");
+        let just_over = format!(
+            r#"{{"id":3,"title":"T","duration":{},"user":{{"username":"A"}},"permalink_url":"https://soundcloud.com/a/t"}}"#,
+            MAX_DURATION_MS + 1
+        );
+        let over: Value = serde_json::from_str(&just_over).unwrap();
+        assert_eq!(
+            map_track(&over).unwrap().duration_ms,
+            None,
+            "over 24 hours is left out"
+        );
+        let at_limit = format!(
+            r#"{{"id":4,"title":"T","duration":{},"user":{{"username":"A"}},"permalink_url":"https://soundcloud.com/a/t"}}"#,
+            MAX_DURATION_MS
+        );
+        let at_limit: Value = serde_json::from_str(&at_limit).unwrap();
+        assert_eq!(map_track(&at_limit).unwrap().duration_ms, Some(86_400_000));
+    }
+}

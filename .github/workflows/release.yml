@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release executable
+        run: cargo build --release --locked
+      - name: Stage add-on.json and bin/banana-soundcloud.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist/bin | Out-Null
+          Copy-Item target/release/banana-soundcloud.exe dist/bin/banana-soundcloud.exe
+          Copy-Item addon.json dist/addon.json
+      - name: Write the release index
+        shell: pwsh
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: node tools/make-index.mjs dist
+      - name: Sign the release index
+        shell: pwsh
+        env:
+          BANANA_ADDON_SIGNING_KEY: ${{ secrets.BANANA_ADDON_SIGNING_KEY }}
+        run: node tools/sign-index.mjs dist/banana-addon.json dist/banana-addon.json.sig
+      - name: Upload the four release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path dist/banana-addon.json.sig)) { throw 'banana-addon.json.sig was not written' }
+          gh release create "${{ github.ref_name }}" dist/bin/banana-soundcloud.exe dist/addon.json dist/banana-addon.json dist/banana-addon.json.sig --title "Banana SoundCloud add-on ${{ github.ref_name }}" --notes "Unofficial SoundCloud add-on for Banana. Search and link resolve only; playback stays in SoundCloud's Widget. See the README for details and the disclaimer."

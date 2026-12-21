@@ -1,0 +1,78 @@
+//! banana-soundcloud: stdio add-on for Banana. Speaks the length-prefixed JSON protocol on stdin and stdout.
+//! Only protocol frames go to stdout. Logs, if any, go to stderr, which the host discards.
+
+use banana_soundcloud::protocol::{
+    AddonMessage, CAPABILITIES, FrameError, FrameReader, HostMessage, MAX_TO_ADDON, PROTOCOL,
+    decode_host, encode_frame, write_frame,
+};
+use banana_soundcloud::soundcloud::{RealHttp, SoundCloud};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::process::ExitCode;
+
+const NAME: &str = "SoundCloud (unofficial)";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            eprintln!("banana-soundcloud: {reason}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = FrameReader::new(BufReader::new(stdin.lock()), MAX_TO_ADDON);
+    let mut writer = BufWriter::new(stdout.lock());
+
+    let first = reader
+        .next_frame()
+        .map_err(read_error)?
+        .ok_or("input ended before hello")?;
+    match decode_host(&first).map_err(|_| "malformed hello".to_string())? {
+        HostMessage::Hello { protocol, .. } if protocol == PROTOCOL => {}
+        HostMessage::Hello { protocol, .. } => {
+            return Err(format!("host protocol {protocol} is not supported"));
+        }
+        _ => return Err("expected hello before any request".into()),
+    }
+    let hello = AddonMessage::Hello {
+        protocol: PROTOCOL,
+        capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+        name: Some(NAME.into()),
+    };
+    send(&mut writer, &hello)?;
+
+    let mut cloud = SoundCloud::new(RealHttp);
+    loop {
+        let Some(frame) = reader.next_frame().map_err(read_error)? else {
+            // Standard input closed: the host is gone, so exit cleanly.
+            return Ok(());
+        };
+        let message = decode_host(&frame).map_err(|_| "malformed host message".to_string())?;
+        let answer = match message {
+            HostMessage::Shutdown => return Ok(()),
+            HostMessage::Hello { .. } => return Err("duplicate hello".into()),
+            HostMessage::Search { id, query } => match cloud.search(&query) {
+                Ok(tracks) => AddonMessage::Results { id, tracks },
+                Err(failure) => failure.into_message(id),
+            },
+            HostMessage::Resolve { id, url } => match cloud.resolve(&url) {
+                Ok(tracks) => AddonMessage::Results { id, tracks },
+                Err(failure) => failure.into_message(id),
+            },
+        };
+        send(&mut writer, &answer)?;
+    }
+}
+
+fn read_error(error: FrameError) -> String {
+    format!("input frame: {error}")
+}
+
+fn send(writer: &mut impl Write, message: &AddonMessage) -> Result<(), String> {
+    let frame = encode_frame(message).map_err(|error| format!("encode frame: {error}"))?;
+    write_frame(writer, &frame).map_err(|error| format!("write frame: {error}"))
+}
