@@ -10,6 +10,8 @@ import {fileURLToPath} from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAKE_INDEX = path.join(ROOT, 'tools', 'make-index.mjs');
 const SIGN_INDEX = path.join(ROOT, 'tools', 'sign-index.mjs');
+const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'addon.json'), 'utf8')).version;
+const TAG = `v${VERSION}`;
 const PRIV_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 
 function makeKeypair() {
@@ -46,12 +48,12 @@ test('make-index writes valid schema 1 index and rejects wrong id, bad version, 
   try {
     const okDir = path.join(tmp, 'ok');
     stage(okDir);
-    const ok = runNode(MAKE_INDEX, [okDir, 'v0.1.0']);
+    const ok = runNode(MAKE_INDEX, [okDir, TAG]);
     assert.equal(ok.status, 0, ok.stderr);
     const idx = JSON.parse(fs.readFileSync(path.join(okDir, 'banana-addon.json'), 'utf8'));
     assert.equal(idx.schema, 1);
     assert.equal(idx.id, 'soundcloud-web');
-    assert.equal(idx.version, '0.1.0');
+    assert.equal(idx.version, VERSION);
     assert.equal(idx.files.length, 2);
     for (const file of idx.files) {
       const bytes = fs.readFileSync(path.join(okDir, file.path));
@@ -65,7 +67,7 @@ test('make-index writes valid schema 1 index and rejects wrong id, bad version, 
 
     const badIdDir = path.join(tmp, 'bad-id');
     stage(badIdDir, {id: 'other-addon'});
-    const badId = runNode(MAKE_INDEX, [badIdDir, 'v0.1.0']);
+    const badId = runNode(MAKE_INDEX, [badIdDir, TAG]);
     assert.notEqual(badId.status, 0);
     assert.match(badId.stderr, /id must be soundcloud-web/);
 
@@ -78,7 +80,7 @@ test('make-index writes valid schema 1 index and rejects wrong id, bad version, 
     const bigDir = path.join(tmp, 'big');
     stage(bigDir);
     fs.truncateSync(path.join(bigDir, 'bin', 'banana-soundcloud.exe'), 64 * 1024 * 1024 + 1);
-    const big = runNode(MAKE_INDEX, [bigDir, 'v0.1.0']);
+    const big = runNode(MAKE_INDEX, [bigDir, TAG]);
     assert.notEqual(big.status, 0);
     assert.match(big.stderr, /exceeds 64 MiB/);
   } finally {
@@ -90,7 +92,7 @@ test('sign-index verifies matching key (hex and base64), rejects missing public 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'banana-sc-sign-'));
   try {
     stage(tmp);
-    const mk = runNode(MAKE_INDEX, [tmp, 'v0.1.0']);
+    const mk = runNode(MAKE_INDEX, [tmp, TAG]);
     assert.equal(mk.status, 0, mk.stderr);
 
     const indexPath = path.join(tmp, 'banana-addon.json');
