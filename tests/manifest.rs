@@ -156,8 +156,22 @@ fn workflows_keep_live_calls_out_of_ci_and_sign_only_on_tags() {
         "CI does not run the ignored live test"
     );
     assert!(release.contains("tags:") && release.contains("v*"));
+    assert!(release.contains("cargo test --locked"));
+    assert!(release.contains("environment: release-sign"));
     assert!(release.contains("BANANA_ADDON_SIGNING_KEY"));
+    assert!(release.contains("BANANA_ADDON_PUBLIC_KEY"));
+    assert!(release.contains("--require-public-key"));
+    assert!(release.contains("--draft"));
     assert!(release.contains("banana-addon.json.sig"));
+    assert!(
+        !ci.contains("@v4") && !ci.contains("@stable"),
+        "CI pins every action to a commit SHA"
+    );
+    assert!(
+        !release.contains("@v4") && !release.contains("@stable"),
+        "release workflow pins every action to a commit SHA"
+    );
+    assert!(Path::new("rust-toolchain.toml").is_file());
     for asset in ["banana-soundcloud.exe", "addon.json", "banana-addon.json"] {
         assert!(release.contains(asset), "release mentions {asset}");
     }
