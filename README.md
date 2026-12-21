@@ -5,7 +5,7 @@ Unofficial. Use at your own risk.
   <img src="docs/assets/banana-soundcloud-hero-light.png" alt="Banana plus SoundCloud: an optional add-on that brings SoundCloud to Banana. Use at your own risk." width="100%" />
 </picture>
 
-An optional add-on for [Banana](https://github.com/banana-music/banana) that searches SoundCloud and resolves pasted SoundCloud track links without an account. Banana works fine without it.
+An optional add-on for [Banana](https://github.com/banana-music/banana) that searches SoundCloud, resolves pasted SoundCloud track links, and loads public artist and album/playlist pages without an account. Banana works fine without it.
 
 > [!WARNING]
 > Use at your own risk. This add-on is unofficial and not endorsed by SoundCloud. It calls SoundCloud's public web API, which SoundCloud probably forbids, and SoundCloud can change or block it at any time.
@@ -13,6 +13,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that sea
 ## What you get
 
 - Search SoundCloud from Banana's search bar. The add-on returns up to 50 tracks per search; Banana may show fewer when text is long.
+- Browse public SoundCloud artist profiles (tracks, albums, and playlists) and album/playlist pages. Answers cap at 50 tracks and 50 collections, while `trackCount` reports the full total on SoundCloud.
 - The add-on also implements `resolve` for public SoundCloud track links, including `on.soundcloud.com` share links, refusing playlists, profiles, and other sites with `unsupported`. Banana does not call `resolve` yet; pasted links currently go through Banana's own code, which refuses `on.soundcloud.com` short links.
 - This add-on handles no audio and scrapes no stream URLs. Banana plays every track through SoundCloud's official Widget at the original permalink, so the uploader keeps the play and the credit.
 
@@ -32,16 +33,16 @@ At runtime, the add-on reads SoundCloud's public web player `client_id` from `so
 
 ### Protocol
 
-The add-on speaks the Banana add-on protocol on stdin and stdout: a 4-byte little-endian length followed by UTF-8 JSON. Host frames are capped at 64 KiB and add-on frames at 1 MiB, with unknown fields rejected in both directions. It answers `hello` with `protocol: 1` and capabilities `["search", "resolve"]`, serves `search` and `resolve` with `results` or `error` (`offline`, `rateLimited` with optional `retryAfterMs` parsed from `Retry-After` delta seconds, `notFound`, `unsupported`, `failed`), and exits on `shutdown` or end of input. One request runs at a time, and each request gets one answer. HTTP calls are capped at 10 seconds with a 12-second total budget per search or resolve, staying under the host's 15-second timeout.
+The add-on speaks the Banana add-on protocol on stdin and stdout: a 4-byte little-endian length followed by UTF-8 JSON. Host frames are capped at 64 KiB and add-on frames at 1 MiB, with unknown fields rejected in both directions. It answers `hello` with `protocol: 1` and capabilities `["search", "resolve", "browse"]`, serves `search`, `resolve`, `artist`, and `collection` with `results`, `artist`, `collection`, or `error` (`offline`, `rateLimited` with optional `retryAfterMs` parsed from `Retry-After` delta seconds, `notFound`, `unsupported`, `failed`), and exits on `shutdown` or end of input. One request runs at a time, and each request gets one answer. HTTP calls are capped at 10 seconds with a 12-second total budget per request, staying under the host's 15-second timeout. Artist and collection answers return up to 50 tracks and 50 collections; `trackCount` carries the real total from SoundCloud.
 
 The full protocol is documented in Banana's [docs/addons.md](https://github.com/banana-music/banana/blob/main/docs/addons.md). This repository is standalone and shares no code or crates with Banana.
 
 ## Layout
 
 ```
-addon.json                manifest; id soundcloud-web, version 0.1.1
+addon.json                manifest; id soundcloud-web, version 0.1.2
 src/protocol.rs           frames, host and add-on messages, limits, golden frame tests
-src/soundcloud.rs         client id discovery, search, resolve, mapping, error mapping, tests
+src/soundcloud.rs         client id discovery, search, resolve, artist, collection, mapping, tests
 src/main.rs               hello handshake and request loop
 tests/manifest.rs         manifest, README, and workflow checks
 tests/fixtures/           recorded SoundCloud JSON shapes used by offline tests

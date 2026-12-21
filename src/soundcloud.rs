@@ -9,7 +9,7 @@ use crate::protocol::{
     MAX_COLLECTIONS, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -30,6 +30,7 @@ const MAX_DESCRIPTION_BYTES: usize = 1000;
 const MAX_PERMALINK_BYTES: usize = 512;
 const MAX_ARTWORK_BYTES: usize = 512;
 const MAX_SCRIPT_FETCHES: usize = 16;
+const MAX_BROWSE_PAGES: usize = 4;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const RESERVED_OWNERS: [&str; 9] = [
     "discover", "search", "you", "pages", "settings", "upload", "stream", "charts", "stations",
@@ -256,32 +257,100 @@ impl<H: Http> SoundCloud<H> {
             .ok_or_else(|| Failure::code(ErrorCode::Failed))?;
         let artist = map_artist(&user_value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
 
-        let tracks_body = self.api_get(
-            |client_id| {
-                format!(
-                    "{API_BASE}/users/{user_id}/tracks?client_id={client_id}&limit={MAX_TRACKS}&offset=0"
-                )
-            },
+        let mut seen_tracks = HashSet::new();
+        let top_path = format!("/users/{user_id}/toptracks");
+        let mut tracks = self.fetch_paged(
+            &format!("{top_path}?limit={MAX_TRACKS}&offset=0"),
+            &top_path,
+            MAX_TRACKS,
             deadline,
-            MAX_API_BYTES,
-        )?;
-        let tracks = parse_search(&tracks_body)?;
+            map_track,
+            |track| track.id.clone(),
+            &mut seen_tracks,
+        );
+        if tracks.len() < MAX_TRACKS && Instant::now() < deadline {
+            let tracks_path = format!("/users/{user_id}/tracks");
+            let more = self.fetch_paged(
+                &format!("{tracks_path}?limit={MAX_TRACKS}&offset=0"),
+                &tracks_path,
+                MAX_TRACKS - tracks.len(),
+                deadline,
+                map_track,
+                |track| track.id.clone(),
+                &mut seen_tracks,
+            );
+            tracks.extend(more);
+        }
 
-        let collections = match self.api_get(
-            |client_id| {
-                format!(
-                    "{API_BASE}/users/{user_id}/playlists?client_id={client_id}&limit={MAX_COLLECTIONS}&offset=0"
-                )
-            },
+        let mut seen_collections = HashSet::new();
+        let playlists_path = format!("/users/{user_id}/playlists");
+        let collections = self.fetch_paged(
+            &format!("{playlists_path}?limit={MAX_COLLECTIONS}&offset=0"),
+            &playlists_path,
+            MAX_COLLECTIONS,
             deadline,
-            MAX_API_BYTES,
-        ) {
-            Ok(body) => parse_collection_summaries(&body)?,
-            Err(failure) if failure.code == ErrorCode::NotFound => Vec::new(),
-            Err(failure) => return Err(failure),
-        };
+            map_collection_summary,
+            |item| item.id.clone(),
+            &mut seen_collections,
+        );
 
         Ok((artist, tracks, collections))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_paged<T>(
+        &mut self,
+        initial_path_and_query: &str,
+        expected_path: &str,
+        max_items: usize,
+        deadline: Instant,
+        map: impl Fn(&Value) -> Option<T>,
+        key: impl Fn(&T) -> String,
+        seen: &mut HashSet<String>,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
+        if max_items == 0 {
+            return out;
+        }
+        let mut next_base = Some(format!("{API_BASE}{initial_path_and_query}"));
+        for _ in 0..MAX_BROWSE_PAGES {
+            let Some(base) = next_base.take() else {
+                break;
+            };
+            if out.len() >= max_items || Instant::now() >= deadline {
+                break;
+            }
+            let Ok(body) = self.api_get(
+                |client_id| append_client_id(&base, client_id),
+                deadline,
+                MAX_API_BYTES,
+            ) else {
+                break;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+                break;
+            };
+            if let Some(items) = value.get("collection").and_then(Value::as_array) {
+                for item in items {
+                    if out.len() >= max_items {
+                        break;
+                    }
+                    if let Some(mapped) = map(item)
+                        && seen.insert(key(&mapped))
+                    {
+                        out.push(mapped);
+                    }
+                }
+            }
+            if out.len() >= max_items {
+                break;
+            }
+            next_base = value
+                .get("next_href")
+                .and_then(Value::as_str)
+                .and_then(|href| sanitize_next_href(href, expected_path));
+        }
+        out
     }
 
     /// Fetches public album or playlist metadata and its tracks (hydrating SoundCloud's stub track entries).
@@ -342,20 +411,19 @@ impl<H: Http> SoundCloud<H> {
         }
 
         let mut hydrated: HashMap<u64, Track> = HashMap::new();
-        if !missing_ids.is_empty() {
+        if !missing_ids.is_empty() && Instant::now() < deadline {
             let csv = missing_ids
                 .iter()
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            let tracks_body = self.api_get(
+            if let Ok(tracks_body) = self.api_get(
                 |client_id| format!("{API_BASE}/tracks?ids={csv}&client_id={client_id}"),
                 deadline,
                 MAX_API_BYTES,
-            )?;
-            let array: Value = serde_json::from_slice(&tracks_body)
-                .map_err(|_| Failure::code(ErrorCode::Failed))?;
-            if let Some(items) = array.as_array() {
+            ) && let Ok(array) = serde_json::from_slice::<Value>(&tracks_body)
+                && let Some(items) = array.as_array()
+            {
                 for item in items {
                     if let (Some(id), Some(track)) =
                         (item.get("id").and_then(Value::as_u64), map_track(item))
@@ -653,8 +721,11 @@ fn map_collection_kind(value: &Value) -> CollectionKind {
     }
 }
 
-fn extract_release_year(value: &Value) -> Option<String> {
-    for key in ["release_date", "display_date", "created_at"] {
+fn extract_release_year(value: &Value, kind: CollectionKind) -> Option<String> {
+    if kind == CollectionKind::Playlist {
+        return None;
+    }
+    for key in ["release_date", "display_date"] {
         let Some(raw) = value.get(key).and_then(Value::as_str) else {
             continue;
         };
@@ -699,7 +770,7 @@ pub fn map_collection_summary(value: &Value) -> Option<CollectionSummary> {
     let permalink = canonical_set_permalink(value.get("permalink_url")?.as_str()?)?;
     let kind = map_collection_kind(value);
     let artwork_url = collection_artwork(value);
-    let release_year = extract_release_year(value);
+    let release_year = extract_release_year(value, kind);
     let track_count = value
         .get("track_count")
         .and_then(Value::as_u64)
@@ -733,7 +804,7 @@ pub fn map_collection(value: &Value) -> Option<Collection> {
         .get("description")
         .and_then(Value::as_str)
         .and_then(clean_description);
-    let release_year = extract_release_year(value);
+    let release_year = extract_release_year(value, kind);
     let track_count = value
         .get("track_count")
         .and_then(Value::as_u64)
@@ -1000,6 +1071,45 @@ pub fn extract_client_id(source: &str) -> Option<String> {
         from = after;
     }
     None
+}
+
+fn append_client_id(base: &str, client_id: &str) -> String {
+    if base.contains('?') {
+        format!("{base}&client_id={client_id}")
+    } else {
+        format!("{base}?client_id={client_id}")
+    }
+}
+
+/// Keeps a `next_href` only when it points to `https://api-v2.soundcloud.com` with the exact expected path, stripping
+/// any `client_id` parameter so the caller always attaches its own current `client_id`.
+fn sanitize_next_href(next_href: &str, expected_path: &str) -> Option<String> {
+    let raw = next_href.trim();
+    if raw.is_empty() || raw.len() > 2048 {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || !url
+            .host_str()?
+            .eq_ignore_ascii_case("api-v2.soundcloud.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != expected_path
+    {
+        return None;
+    }
+    let mut clean = Url::parse(&format!("{API_BASE}{expected_path}")).ok()?;
+    {
+        let mut pairs = clean.query_pairs_mut();
+        for (k, v) in url.query_pairs() {
+            if k != "client_id" {
+                pairs.append_pair(&k, &v);
+            }
+        }
+    }
+    Some(clean.into())
 }
 
 fn encode_component(value: &str) -> String {
@@ -1682,8 +1792,12 @@ mod tests {
             "avatar_url":"https://i1.sndcdn.com/avatars-42-large.jpg","description":"Synth producer",
             "city":"Warsaw","country_code":"PL","followers_count":1200,"track_count":3,"playlist_count":1,"verified":false
         }"#;
+        let top_tracks_json = r#"{"collection":[
+            {"id":101,"title":"Top One","duration":180000,"user":{"username":"Uploader"},"permalink_url":"https://soundcloud.com/uploader/top-one"}
+        ]}"#;
         let tracks_json = r#"{"collection":[
-            {"id":101,"title":"Track One","duration":180000,"user":{"username":"Uploader"},"permalink_url":"https://soundcloud.com/uploader/track-one"}
+            {"id":101,"title":"Top One","duration":180000,"user":{"username":"Uploader"},"permalink_url":"https://soundcloud.com/uploader/top-one"},
+            {"id":102,"title":"Track Two","duration":190000,"user":{"username":"Uploader"},"permalink_url":"https://soundcloud.com/uploader/track-two"}
         ]}"#;
         let playlists_json = r#"{"collection":[
             {"id":501,"title":"Night Album","is_album":true,"set_type":"album","track_count":6,"release_date":"2024-05-01T00:00:00Z",
@@ -1696,6 +1810,7 @@ mod tests {
             Reply::Ok(200, None, HOME),
             Reply::Ok(200, None, APP_JS),
             Reply::Ok(200, None, user_json),
+            Reply::Ok(200, None, top_tracks_json),
             Reply::Ok(200, None, tracks_json),
             Reply::Ok(200, None, playlists_json),
         ]);
@@ -1706,13 +1821,109 @@ mod tests {
         assert_eq!(artist.name, "Uploader");
         assert_eq!(artist.location.as_deref(), Some("Warsaw, PL"));
         assert_eq!(artist.followers_count, Some(1200));
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].title, "Track One");
+        let titles: Vec<&str> = tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["Top One", "Track Two"]);
         assert_eq!(collections.len(), 2);
         assert_eq!(collections[0].kind, CollectionKind::Album);
         assert_eq!(collections[0].release_year.as_deref(), Some("2024"));
         assert_eq!(collections[1].kind, CollectionKind::Playlist);
-        assert_eq!(collections[1].release_year.as_deref(), Some("2023"));
+        assert_eq!(
+            collections[1].release_year, None,
+            "ordinary playlists do not report created_at as releaseYear"
+        );
+    }
+
+    #[test]
+    fn artist_follows_next_href_past_empty_first_page_and_rejects_unsafe_hrefs() {
+        let user_json = r#"{
+            "kind":"user","id":99,"username":"BigArtist","permalink_url":"https://soundcloud.com/bigartist"
+        }"#;
+        let top_empty =
+            r#"{"collection":[],"next_href":"https://evil.test/users/99/toptracks?offset=50"}"#;
+        let tracks_page1 = r#"{"collection":[],"next_href":"https://api-v2.soundcloud.com/users/99/tracks?offset=50&limit=50&client_id=stale"}"#;
+        let tracks_page2 = r#"{"collection":[
+            {"id":201,"title":"Page Two Track","duration":150000,"user":{"username":"BigArtist"},"permalink_url":"https://soundcloud.com/bigartist/page-two-track"}
+        ]}"#;
+        let playlists_page1 = r#"{"collection":[],"next_href":"https://api-v2.soundcloud.com/users/99/playlists?offset=50&limit=50"}"#;
+        let playlists_page2 = r#"{"collection":[
+            {"id":601,"title":"Page Two Album","is_album":true,"set_type":"album","display_date":"2022-09-01T00:00:00Z",
+             "permalink_url":"https://soundcloud.com/bigartist/sets/page-two-album","user":{"username":"BigArtist"}}
+        ]}"#;
+        let http = FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, user_json),
+            Reply::Ok(200, None, top_empty),
+            Reply::Ok(200, None, tracks_page1),
+            Reply::Ok(200, None, tracks_page2),
+            Reply::Ok(200, None, playlists_page1),
+            Reply::Ok(200, None, playlists_page2),
+        ]);
+        let mut cloud = SoundCloud::new(http);
+        let (artist, tracks, collections) = cloud.artist("soundcloud:users:99").unwrap();
+        assert_eq!(artist.name, "BigArtist");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "Page Two Track");
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].title, "Page Two Album");
+        assert_eq!(collections[0].release_year.as_deref(), Some("2022"));
+        let seen = cloud.http.seen();
+        assert!(
+            !seen.iter().any(|u| u.contains("evil.test")),
+            "unsafe next_href must never be requested"
+        );
+        assert!(
+            seen.iter().any(|u| u.contains(
+                "/users/99/tracks?offset=50&limit=50&client_id=0123456789abcdef0123456789abcdef"
+            )),
+            "next_href must replace stale client_id with current id, saw: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn artist_and_collection_keep_loaded_data_when_followup_requests_fail() {
+        let user_json = r#"{
+            "kind":"user","id":55,"username":"Partial","permalink_url":"https://soundcloud.com/partial"
+        }"#;
+        let top_tracks_json = r#"{"collection":[
+            {"id":301,"title":"Loaded Track","duration":120000,"user":{"username":"Partial"},"permalink_url":"https://soundcloud.com/partial/loaded"}
+        ]}"#;
+        let http = FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, user_json),
+            Reply::Ok(200, None, top_tracks_json),
+            Reply::Ok(404, None, ""),
+            Reply::Ok(429, Some("10"), ""),
+        ]);
+        let mut cloud = SoundCloud::new(http);
+        let (artist, tracks, collections) = cloud.artist("https://soundcloud.com/partial").unwrap();
+        assert_eq!(artist.name, "Partial");
+        assert_eq!(tracks.len(), 1);
+        assert!(collections.is_empty());
+
+        let playlist_json = r#"{
+            "kind":"playlist","id":702,"title":"Partial Album","is_album":true,"set_type":"album",
+            "permalink_url":"https://soundcloud.com/partial/sets/partial-album",
+            "user":{"username":"Partial","permalink_url":"https://soundcloud.com/partial"},
+            "tracks":[
+                {"id":301,"title":"Loaded Track","duration":120000,"user":{"username":"Partial"},"permalink_url":"https://soundcloud.com/partial/loaded"},
+                {"id":302}
+            ]
+        }"#;
+        let http2 = FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, playlist_json),
+            Reply::Network,
+        ]);
+        let mut cloud2 = SoundCloud::new(http2);
+        let (col, col_tracks) = cloud2
+            .collection("https://soundcloud.com/partial/sets/partial-album")
+            .unwrap();
+        assert_eq!(col.title, "Partial Album");
+        assert_eq!(col_tracks.len(), 1);
+        assert_eq!(col_tracks[0].title, "Loaded Track");
     }
 
     #[test]
