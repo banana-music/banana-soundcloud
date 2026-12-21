@@ -89,6 +89,11 @@ pub enum HostMessage {
         id: u32,
         token: AccountToken,
     },
+    /// Account state question, sign-in request or sign-out. Answered with an `account` frame.
+    Account {
+        id: u32,
+        action: AccountAction,
+    },
     Resolve {
         id: u32,
         url: String,
@@ -104,6 +109,15 @@ pub enum HostMessage {
         target: String,
     },
     Shutdown,
+}
+
+/// What the host asks about the account. `signIn` asks the add-on to start the window flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountAction {
+    Status,
+    SignIn,
+    SignOut,
 }
 
 /// One track in a `results` answer. A SoundCloud track always carries its canonical public `permalink`.
@@ -316,6 +330,7 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
             return serde_json::from_value(value).map_err(|_| FrameError::Malformed);
         }
         Some("accountToken") => &["type", "id", "token"],
+        Some("account") => &["type", "id", "action"],
         Some("search") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
         Some("artist") => &["type", "id", "ref"],
@@ -626,7 +641,8 @@ mod tests {
             r#"{"type":"search","id":1,"query":"a","limit":5}"#,
             r#"{"type":"resolve","id":1,"url":"https://soundcloud.com/a/b","extra":null}"#,
             r#"{"type":"shutdown","id":1}"#,
-            r#"{"type":"account","id":1,"action":"status"}"#,
+            r#"{"type":"account","id":1,"action":"refresh"}"#,
+            r#"{"type":"account","id":1,"action":"status","extra":1}"#,
             r#"{"type":"play","id":1}"#,
             r#"{"type":"unknown"}"#,
             r#"{}"#,
