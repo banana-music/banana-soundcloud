@@ -4,9 +4,9 @@
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse"],"name":"SoundCloud (unofficial)"}"#;
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks"],"name":"SoundCloud (unofficial)"}"#;
 
-const WINDOW_HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","account"],"name":"SoundCloud (unofficial)"}"#;
+const WINDOW_HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account"],"name":"SoundCloud (unofficial)"}"#;
 
 fn start() -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-soundcloud"))
@@ -97,6 +97,39 @@ fn account_frames_are_answered_when_the_host_offers_the_sign_in_window() {
         rest(&mut stdout).is_empty(),
         "nothing follows the last account answer"
     );
+}
+
+#[test]
+fn artist_tracks_requests_are_routed_and_refused_before_any_network_call() {
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    send(
+        &mut stdin,
+        r#"{"type":"hello","protocol":1,"banana":"0.3.0"}"#,
+    );
+    assert_eq!(recv(&mut stdout), HELLO_REPLY);
+    // A link that is not a SoundCloud profile, and a cursor this add-on never made, are answered at once.
+    send(
+        &mut stdin,
+        r#"{"type":"artistTracks","id":1,"ref":"https://evil.test/x"}"#,
+    );
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"error","id":1,"code":"unsupported"}"#
+    );
+    send(
+        &mut stdin,
+        r#"{"type":"artistTracks","id":2,"ref":"https://soundcloud.com/uploader","cursor":"not-ours"}"#,
+    );
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"error","id":2,"code":"unsupported"}"#
+    );
+    send(&mut stdin, r#"{"type":"shutdown"}"#);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(rest(&mut stdout).is_empty());
 }
 
 #[test]

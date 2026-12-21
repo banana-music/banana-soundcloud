@@ -197,6 +197,12 @@ fn serve_general(
                 },
                 Err(failure) => failure.into_message(id),
             },
+            HostMessage::ArtistTracks { id, target, cursor } => {
+                match cloud.artist_tracks(&target, cursor.as_deref()) {
+                    Ok((tracks, next)) => AddonMessage::ArtistTracks { id, tracks, next },
+                    Err(failure) => failure.into_message(id),
+                }
+            }
             HostMessage::Collection { id, target } => match cloud.collection(&target) {
                 Ok((collection, tracks)) => AddonMessage::Collection {
                     id,
