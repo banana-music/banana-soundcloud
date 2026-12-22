@@ -391,7 +391,10 @@ impl<H: Http> SoundCloud<H> {
     pub fn artist(
         &mut self,
         target: &str,
-    ) -> Result<(Artist, Vec<Track>, Vec<CollectionSummary>), Failure> {
+    ) -> Result<(Artist, Vec<Track>, Vec<CollectionSummary>), Failure>
+    where
+        H: Clone + Send,
+    {
         let raw = target.trim();
         if raw.is_empty() || raw.len() > MAX_URL_BYTES {
             return Err(Failure::code(ErrorCode::Unsupported));
@@ -426,42 +429,48 @@ impl<H: Http> SoundCloud<H> {
             .ok_or_else(|| Failure::code(ErrorCode::Failed))?;
         let artist = map_artist(&user_value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
 
-        let mut seen_tracks = HashSet::new();
-        let top_path = format!("/users/{user_id}/toptracks");
-        let mut tracks = self.fetch_paged(
-            &format!("{top_path}?limit={MAX_TRACKS}&offset=0"),
-            &top_path,
-            MAX_TRACKS,
-            deadline,
-            map_track,
-            |track| track.id.clone(),
-            &mut seen_tracks,
-        );
-        if tracks.len() < MAX_TRACKS && Instant::now() < deadline {
-            let tracks_path = format!("/users/{user_id}/tracks");
-            let more = self.fetch_paged(
-                &format!("{tracks_path}?limit={MAX_TRACKS}&offset=0"),
-                &tracks_path,
-                MAX_TRACKS - tracks.len(),
+        // The playlists need only the user's id, so they are read while the songs are.
+        let mut side = self.share();
+        let (tracks, collections) = thread::scope(|scope| {
+            let collections = scope.spawn(move || {
+                let playlists_path = format!("/users/{user_id}/playlists");
+                side.fetch_paged(
+                    &format!("{playlists_path}?limit={MAX_COLLECTIONS}&offset=0"),
+                    &playlists_path,
+                    MAX_COLLECTIONS,
+                    deadline,
+                    map_collection_summary,
+                    |item| item.id.clone(),
+                    &mut HashSet::new(),
+                )
+            });
+
+            let mut seen_tracks = HashSet::new();
+            let top_path = format!("/users/{user_id}/toptracks");
+            let mut tracks = self.fetch_paged(
+                &format!("{top_path}?limit={MAX_TRACKS}&offset=0"),
+                &top_path,
+                MAX_TRACKS,
                 deadline,
                 map_track,
                 |track| track.id.clone(),
                 &mut seen_tracks,
             );
-            tracks.extend(more);
-        }
-
-        let mut seen_collections = HashSet::new();
-        let playlists_path = format!("/users/{user_id}/playlists");
-        let collections = self.fetch_paged(
-            &format!("{playlists_path}?limit={MAX_COLLECTIONS}&offset=0"),
-            &playlists_path,
-            MAX_COLLECTIONS,
-            deadline,
-            map_collection_summary,
-            |item| item.id.clone(),
-            &mut seen_collections,
-        );
+            if tracks.len() < MAX_TRACKS && Instant::now() < deadline {
+                let tracks_path = format!("/users/{user_id}/tracks");
+                let more = self.fetch_paged(
+                    &format!("{tracks_path}?limit={MAX_TRACKS}&offset=0"),
+                    &tracks_path,
+                    MAX_TRACKS - tracks.len(),
+                    deadline,
+                    map_track,
+                    |track| track.id.clone(),
+                    &mut seen_tracks,
+                );
+                tracks.extend(more);
+            }
+            (tracks, collections.join().unwrap_or_default())
+        });
 
         Ok((artist, tracks, collections))
     }
@@ -1915,7 +1924,6 @@ fn encode_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use std::collections::VecDeque;
 
     #[derive(Clone)]
@@ -1926,20 +1934,28 @@ mod tests {
 
     #[derive(Clone)]
     struct FakeHttp {
-        replies: RefCell<VecDeque<Reply>>,
-        seen: RefCell<Vec<String>>,
+        replies: Arc<Mutex<VecDeque<Reply>>>,
+        /// Answers to an artist's playlists, which are asked for while the songs are, so they have no place in the queue.
+        playlists: Arc<Mutex<VecDeque<Reply>>>,
+        seen: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeHttp {
         fn new(replies: Vec<Reply>) -> Self {
             Self {
-                replies: RefCell::new(replies.into()),
-                seen: RefCell::new(Vec::new()),
+                replies: Arc::new(Mutex::new(replies.into())),
+                playlists: Arc::default(),
+                seen: Arc::default(),
             }
         }
 
+        fn with_playlists(self, replies: Vec<Reply>) -> Self {
+            self.playlists.lock().unwrap().extend(replies);
+            self
+        }
+
         fn seen(&self) -> Vec<String> {
-            self.seen.borrow().clone()
+            self.seen.lock().unwrap().clone()
         }
     }
 
@@ -1951,10 +1967,15 @@ mod tests {
             _accept: &str,
             _max_bytes: usize,
         ) -> Result<HttpResponse, HttpError> {
-            self.seen.borrow_mut().push(url.to_owned());
-            match self
-                .replies
-                .borrow_mut()
+            self.seen.lock().unwrap().push(url.to_owned());
+            let queue = if url.contains("/playlists?") {
+                &self.playlists
+            } else {
+                &self.replies
+            };
+            match queue
+                .lock()
+                .unwrap()
                 .pop_front()
                 .expect("unexpected request")
             {
@@ -2398,7 +2419,8 @@ mod tests {
         cloud
             .http
             .replies
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push_back(Reply::Ok(200, None, SEARCH_FIXTURE));
         let again = cloud.search("night drive").unwrap();
         assert_eq!(again.len(), 2);
@@ -2640,7 +2662,7 @@ mod tests {
             )
         );
         // A playlist or user object from resolve is unsupported, not a track.
-        cloud.http.replies.borrow_mut().push_back(Reply::Ok(
+        cloud.http.replies.lock().unwrap().push_back(Reply::Ok(
             200,
             None,
             r#"{"kind":"playlist","id":5}"#,
@@ -2651,7 +2673,7 @@ mod tests {
                 .unwrap_err(),
             Failure::code(ErrorCode::Unsupported)
         );
-        cloud.http.replies.borrow_mut().push_back(Reply::Ok(
+        cloud.http.replies.lock().unwrap().push_back(Reply::Ok(
             200,
             None,
             r#"{"kind":"user","id":5}"#,
@@ -2666,7 +2688,8 @@ mod tests {
         cloud
             .http
             .replies
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push_back(Reply::Ok(404, None, ""));
         assert_eq!(
             cloud
@@ -2675,7 +2698,7 @@ mod tests {
             Failure::code(ErrorCode::NotFound)
         );
         // A track that cannot be mapped (no uploader) is failed, never an empty success.
-        cloud.http.replies.borrow_mut().push_back(Reply::Ok(
+        cloud.http.replies.lock().unwrap().push_back(Reply::Ok(
             200,
             None,
             r#"{"kind":"track","id":9,"title":"T","permalink_url":"https://soundcloud.com/a/t"}"#,
@@ -2690,7 +2713,8 @@ mod tests {
         cloud
             .http
             .replies
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push_back(Reply::Ok(200, None, "not json"));
         assert_eq!(
             cloud
@@ -2702,7 +2726,8 @@ mod tests {
         cloud
             .http
             .replies
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push_back(Reply::Ok(200, None, RESOLVE_FIXTURE));
         assert_eq!(
             cloud
@@ -2956,8 +2981,8 @@ mod tests {
             Reply::Ok(200, None, user_json),
             Reply::Ok(200, None, top_tracks_json),
             Reply::Ok(200, None, tracks_json),
-            Reply::Ok(200, None, playlists_json),
-        ]);
+        ])
+        .with_playlists(vec![Reply::Ok(200, None, playlists_json)]);
         let mut cloud = SoundCloud::new(http);
         let (artist, tracks, collections) =
             cloud.artist("https://soundcloud.com/uploader").unwrap();
@@ -3000,6 +3025,8 @@ mod tests {
             Reply::Ok(200, None, top_empty),
             Reply::Ok(200, None, tracks_page1),
             Reply::Ok(200, None, tracks_page2),
+        ])
+        .with_playlists(vec![
             Reply::Ok(200, None, playlists_page1),
             Reply::Ok(200, None, playlists_page2),
         ]);
@@ -3600,8 +3627,8 @@ mod tests {
             Reply::Ok(200, None, user_json),
             Reply::Ok(200, None, top_tracks_json),
             Reply::Ok(404, None, ""),
-            Reply::Ok(429, Some("10"), ""),
-        ]);
+        ])
+        .with_playlists(vec![Reply::Ok(429, Some("10"), "")]);
         let mut cloud = SoundCloud::new(http);
         let (artist, tracks, collections) = cloud.artist("https://soundcloud.com/partial").unwrap();
         assert_eq!(artist.name, "Partial");
