@@ -13,7 +13,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that sea
 ## What you get
 
 - Search SoundCloud from Banana's search bar. The add-on returns up to 50 tracks per search; Banana may show fewer when text is long.
-- Browse public SoundCloud artist profiles (tracks, albums, and playlists) and album/playlist pages. Answers cap at 50 tracks and 50 collections, while `trackCount` reports the full total on SoundCloud.
+- Browse public SoundCloud artist profiles (tracks, albums, and playlists) and album/playlist pages. A Banana that can page song lists shows all of an artist's tracks and every song of an album or playlist, a page at a time. A Banana that can read song dates also gets the date of each song.
 - After you sign in, see your liked songs, your playlists, the playlists you liked and the artists you follow. This is read only: the add-on never likes, follows or edits anything. Private songs are left out, because SoundCloud's official player cannot play them.
 - The add-on also implements `resolve` for public SoundCloud track links, including `on.soundcloud.com` share links, refusing playlists, profiles, and other sites with `unsupported`. Banana does not call `resolve` yet; pasted links currently go through Banana's own code, which refuses `on.soundcloud.com` short links.
 - This add-on handles no audio and scrapes no stream URLs. Banana plays every track through SoundCloud's official Widget at the original permalink, so the uploader keeps the play and the credit.
@@ -23,6 +23,8 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that sea
 1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
 2. Find SoundCloud (unofficial) and press Install.
 3. Turn it on. Newly installed add-ons start off.
+
+Version 0.3.0 needs a Banana that can list your SoundCloud library. An older Banana keeps the 0.2.0 you already have, and it can't install 0.3.0 from scratch.
 
 To remove it, press Uninstall and then Confirm uninstall on the same card. That deletes the add-on and its saved data. Banana keeps working without it.
 
@@ -47,7 +49,7 @@ The full protocol is documented in Banana's [docs/addons.md](https://github.com/
 ## Layout
 
 ```
-addon.json                manifest; id soundcloud-web, version 0.1.2
+addon.json                manifest; id soundcloud-web
 src/protocol.rs           frames, host and add-on messages, limits, golden frame tests
 src/library.rs            the signed-in account's lists and the session they are read with
 src/soundcloud.rs         client id discovery, search, resolve, artist, collection, mapping, tests
