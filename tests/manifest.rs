@@ -65,6 +65,7 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
             "resolve",
             "browse",
             "browseTracks",
+            "related",
             "account",
             "library"
         ])
@@ -126,6 +127,7 @@ fn manifest_text_and_paths_follow_the_host_limits() {
                     | "resolve"
                     | "browse"
                     | "browseTracks"
+                    | "related"
                     | "play"
                     | "account"
                     | "library"
