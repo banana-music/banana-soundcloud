@@ -916,6 +916,7 @@ pub fn map_track(value: &Value) -> Option<Track> {
                 .and_then(Value::as_str)
                 .and_then(clean_artwork_url)
         });
+    let (release_date, upload_date) = track_days(value);
     Some(Track {
         id: format!("soundcloud:tracks:{id}"),
         title,
@@ -924,6 +925,8 @@ pub fn map_track(value: &Value) -> Option<Track> {
         duration_ms,
         permalink,
         artwork_url,
+        release_date,
+        upload_date,
     })
 }
 
@@ -1041,6 +1044,28 @@ fn map_collection_kind(value: &Value) -> CollectionKind {
         _ if value.get("is_album").and_then(Value::as_bool) == Some(true) => CollectionKind::Album,
         _ => CollectionKind::Playlist,
     }
+}
+
+/// The day a track came out, or the day it was put on SoundCloud when it has no release date. `display_date` can be either
+/// kind of day, so it never counts as the release.
+fn track_days(value: &Value) -> (Option<String>, Option<String>) {
+    let day = |key: &str| value.get(key).and_then(Value::as_str).and_then(day_of);
+    let release = day("release_date");
+    let upload = match release {
+        Some(_) => None,
+        None => day("display_date").or_else(|| day("created_at")),
+    };
+    (release, upload)
+}
+
+/// The `YYYY-MM-DD` that SoundCloud's UTC times start with. Banana checks that the day exists.
+fn day_of(time: &str) -> Option<String> {
+    let day = time.trim().get(..10)?;
+    let shaped = day.bytes().enumerate().all(|(at, byte)| match at {
+        4 | 7 => byte == b'-',
+        _ => byte.is_ascii_digit(),
+    });
+    (shaped && ("1900".."2101").contains(&&day[..4])).then(|| day.to_owned())
 }
 
 fn extract_release_year(value: &Value, kind: CollectionKind) -> Option<String> {
@@ -1756,6 +1781,8 @@ mod tests {
                 duration_ms: Some(215000),
                 permalink: "https://soundcloud.com/uploader/night-drive".into(),
                 artwork_url: Some("https://i1.sndcdn.com/artworks-abc-large.jpg".into()),
+                release_date: None,
+                upload_date: None,
             }
         );
         assert_eq!(
@@ -1768,6 +1795,8 @@ mod tests {
                 duration_ms: None,
                 permalink: "https://soundcloud.com/other/second-track".into(),
                 artwork_url: None,
+                release_date: None,
+                upload_date: None,
             }
         );
         // A response that is not a search answer is failed, not empty.
@@ -2056,6 +2085,8 @@ mod tests {
                 duration_ms: Some(180000),
                 permalink: "https://soundcloud.com/artist-name/resolved-song".into(),
                 artwork_url: None,
+                release_date: None,
+                upload_date: None,
             }
         );
         let seen = cloud.http.seen();
@@ -2223,6 +2254,50 @@ mod tests {
         );
         let at_limit: Value = serde_json::from_str(&at_limit).unwrap();
         assert_eq!(map_track(&at_limit).unwrap().duration_ms, Some(86_400_000));
+    }
+
+    #[test]
+    fn a_track_has_its_release_day_and_only_without_one_the_day_of_its_upload() {
+        let days = |extra: &str| {
+            let raw = format!(
+                r#"{{"id":1,"title":"T","user":{{"username":"A"}},"permalink_url":"https://soundcloud.com/a/t"{extra}}}"#
+            );
+            let track = map_track(&serde_json::from_str(&raw).unwrap()).unwrap();
+            (track.release_date, track.upload_date)
+        };
+        let day = |day: &str| Some(day.to_owned());
+        let uploaded =
+            r#","display_date":"2007-09-22T14:45:46Z","created_at":"2007-09-21T14:45:46Z""#;
+        assert_eq!(
+            days(&format!(
+                r#","release_date":"2003-06-02T00:00:00Z"{uploaded}"#
+            )),
+            (day("2003-06-02"), None)
+        );
+        for none in [r#","release_date":null"#, r#","release_date":"""#, ""] {
+            assert_eq!(
+                days(&format!("{none}{uploaded}")),
+                (None, day("2007-09-22")),
+                "{none}"
+            );
+        }
+        assert_eq!(
+            days(r#","display_date":null,"created_at":"2012-05-23T01:02:03Z""#),
+            (None, day("2012-05-23"))
+        );
+        for bad in [
+            "0001-01-01T00:00:00Z",
+            "2012/05/23 01:02",
+            "2012",
+            "soon",
+            "ääääääää",
+        ] {
+            assert_eq!(
+                days(&format!(r#","release_date":"{bad}","created_at":"{bad}""#)),
+                (None, None),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

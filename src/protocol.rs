@@ -145,6 +145,13 @@ pub struct Track {
     pub permalink: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork_url: Option<String>,
+    /// The day it came out, `YYYY-MM-DD`. Like `upload_date` it is sent only to a Banana that reads it: any other stops an
+    /// add-on for a field it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    /// The day it was put on SoundCloud, when no release day is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_date: Option<String>,
 }
 
 /// Public profile metadata for an artist (SoundCloud user).
@@ -286,7 +293,31 @@ pub enum ErrorCode {
     Failed,
 }
 
+/// The variable that names the optional fields this Banana reads, and the word for the days of a track.
+pub const FEATURES_ENV: &str = "BANANA_ADDON_FEATURES";
+const TRACK_DATES: &str = "trackDates";
+
+/// Whether the features a Banana named hold the days of a track.
+pub fn reads_track_dates(features: Option<&str>) -> bool {
+    features.is_some_and(|words| words.split_whitespace().any(|word| word == TRACK_DATES))
+}
+
 impl AddonMessage {
+    /// The message as a Banana that does not read `trackDates` takes it.
+    pub fn without_track_dates(mut self) -> Self {
+        if let Self::Results { tracks, .. }
+        | Self::Artist { tracks, .. }
+        | Self::Collection { tracks, .. }
+        | Self::ArtistTracks { tracks, .. } = &mut self
+        {
+            for track in tracks {
+                track.release_date = None;
+                track.upload_date = None;
+            }
+        }
+        self
+    }
+
     /// True when the message stays inside the bounds the host checks.
     pub fn is_bounded(&self) -> bool {
         match self {
@@ -592,6 +623,8 @@ mod tests {
             duration_ms: Some(215000),
             permalink: "https://soundcloud.com/uploader/night-drive".into(),
             artwork_url: Some("https://i1.sndcdn.com/artworks-abc-large.jpg".into()),
+            release_date: None,
+            upload_date: None,
         };
         let message = AddonMessage::Results {
             id: 5,
@@ -644,6 +677,8 @@ mod tests {
             duration_ms: None,
             permalink: "https://soundcloud.com/a/t".into(),
             artwork_url: None,
+            release_date: None,
+            upload_date: None,
         }
     }
 
@@ -674,6 +709,51 @@ mod tests {
                 format!(r#"{{"type":"error","id":1,"code":"{name}"}}"#)
             );
             assert_eq!(decode_addon(body.as_bytes()).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn days_go_only_to_a_banana_that_names_them_and_in_every_answer_with_tracks() {
+        for (features, reads) in [
+            (Some("artists releaseDate trackDates"), true),
+            (Some("trackDates"), true),
+            (Some("artists releaseDate"), false),
+            (Some("trackDatesLater"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(reads_track_dates(features), reads, "{features:?}");
+        }
+        let track = |release: Option<&str>, upload: Option<&str>| Track {
+            release_date: release.map(str::to_owned),
+            upload_date: upload.map(str::to_owned),
+            ..slim_track()
+        };
+        let messages = |tracks: Vec<Track>| {
+            [
+                AddonMessage::Results {
+                    id: 1,
+                    tracks: tracks.clone(),
+                },
+                AddonMessage::ArtistTracks {
+                    id: 1,
+                    tracks,
+                    next: None,
+                    incomplete: false,
+                },
+            ]
+        };
+        let dated = messages(vec![
+            track(Some("2003-06-02"), None),
+            track(None, Some("2007-09-22")),
+        ]);
+        let plain = messages(vec![slim_track(), slim_track()]);
+        for (dated, plain) in dated.into_iter().zip(plain) {
+            let body = serde_json::to_string(&dated).unwrap();
+            assert!(body.contains(r#""releaseDate":"2003-06-02""#));
+            assert!(body.contains(r#""uploadDate":"2007-09-22""#));
+            assert_eq!(dated.without_track_dates(), plain);
+            assert!(!serde_json::to_string(&plain).unwrap().contains("Date"));
         }
     }
 
