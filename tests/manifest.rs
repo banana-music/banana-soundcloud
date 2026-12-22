@@ -61,6 +61,7 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
         provider["capabilities"],
         serde_json::json!([
             "search",
+            "catalogSearch",
             "resolve",
             "browse",
             "browseTracks",
@@ -119,7 +120,16 @@ fn manifest_text_and_paths_follow_the_host_limits() {
     assert!(capabilities.iter().all(|c| {
         matches!(
             c.as_str(),
-            Some("search" | "resolve" | "browse" | "browseTracks" | "play" | "account" | "library")
+            Some(
+                "search"
+                    | "catalogSearch"
+                    | "resolve"
+                    | "browse"
+                    | "browseTracks"
+                    | "play"
+                    | "account"
+                    | "library"
+            )
         )
     }));
 }

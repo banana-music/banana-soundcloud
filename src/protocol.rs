@@ -22,9 +22,12 @@ pub const MAX_COLLECTIONS: usize = 50;
 pub const MAX_QUERY_BYTES: usize = 120;
 /// A pasted URL or browse reference, in bytes.
 pub const MAX_URL_BYTES: usize = 500;
+/// The limit for each optional list in a search answer.
+pub const MAX_CATALOG_RESULTS: usize = 10;
 /// The capabilities this add-on declares, in the order the hello frame lists them.
-pub const CAPABILITIES: [&str; 6] = [
+pub const CAPABILITIES: [&str; 7] = [
     "search",
+    "catalogSearch",
     "resolve",
     "browse",
     "browseTracks",
@@ -90,6 +93,10 @@ pub enum HostMessage {
         sign_in_window: bool,
     },
     Search {
+        id: u32,
+        query: String,
+    },
+    CatalogSearch {
         id: u32,
         query: String,
     },
@@ -186,6 +193,13 @@ pub struct Track {
     pub permalink: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork_url: Option<String>,
+    /// The day it came out, `YYYY-MM-DD`. Like `upload_date` it is sent only to a Banana that reads it: any other stops an
+    /// add-on for a field it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    /// The day it was put on SoundCloud, when no release day is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_date: Option<String>,
 }
 
 /// Public profile metadata for an artist (SoundCloud user).
@@ -278,6 +292,11 @@ pub enum AddonMessage {
         id: u32,
         tracks: Vec<Track>,
     },
+    Catalog {
+        id: u32,
+        artists: Vec<Artist>,
+        collections: Vec<CollectionSummary>,
+    },
     Artist {
         id: u32,
         artist: Artist,
@@ -353,7 +372,37 @@ fn is_cursor(next: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\''))
 }
 
+/// The variable that names the optional fields this Banana reads, and the word for the days of a track.
+pub const FEATURES_ENV: &str = "BANANA_ADDON_FEATURES";
+const TRACK_DATES: &str = "trackDates";
+
+/// Whether the features a Banana named hold the days of a track.
+pub fn reads_track_dates(features: Option<&str>) -> bool {
+    features.is_some_and(|words| words.split_whitespace().any(|word| word == TRACK_DATES))
+}
+
 impl AddonMessage {
+    /// The message as a Banana that does not read `trackDates` takes it.
+    pub fn without_track_dates(mut self) -> Self {
+        // Every kind is named, so a new answer with songs does not compile until it is sorted here too.
+        let tracks = match &mut self {
+            Self::Results { tracks, .. }
+            | Self::Artist { tracks, .. }
+            | Self::Collection { tracks, .. }
+            | Self::ArtistTracks { tracks, .. }
+            | Self::Library { tracks, .. } => tracks,
+            Self::Hello { .. }
+            | Self::Catalog { .. }
+            | Self::Account { .. }
+            | Self::Error { .. } => return self,
+        };
+        for track in tracks {
+            track.release_date = None;
+            track.upload_date = None;
+        }
+        self
+    }
+
     /// True when the message stays inside the bounds the host checks.
     pub fn is_bounded(&self) -> bool {
         match self {
@@ -370,6 +419,11 @@ impl AddonMessage {
                     && name.as_ref().is_none_or(|n| n.chars().count() <= 60)
             }
             Self::Results { tracks, .. } => tracks.len() <= MAX_TRACKS,
+            Self::Catalog {
+                artists,
+                collections,
+                ..
+            } => artists.len() <= MAX_CATALOG_RESULTS && collections.len() <= MAX_CATALOG_RESULTS,
             Self::Artist {
                 tracks,
                 collections,
@@ -435,7 +489,7 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         }
         Some("accountToken") => &["type", "id", "token"],
         Some("account") => &["type", "id", "action"],
-        Some("search") => &["type", "id", "query"],
+        Some("search" | "catalogSearch") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
         Some("artist") => &["type", "id", "ref"],
         Some("collection") => &["type", "id", "ref"],
@@ -641,7 +695,7 @@ mod tests {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             name: Some("SoundCloud (unofficial)".into()),
         };
-        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account","library"],"name":"SoundCloud (unofficial)"}"#;
+        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","catalogSearch","resolve","browse","browseTracks","account","library"],"name":"SoundCloud (unofficial)"}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
         assert_eq!(decode_addon(expected_body.as_bytes()).unwrap(), message);
         // Name is optional.
@@ -657,6 +711,27 @@ mod tests {
     }
 
     #[test]
+    fn catalog_uses_a_separate_request_and_both_reply_lists_are_required() {
+        assert_eq!(
+            decode_host(br#"{"type":"catalogSearch","id":8,"query":"inoqx"}"#).unwrap(),
+            HostMessage::CatalogSearch {
+                id: 8,
+                query: "inoqx".into()
+            }
+        );
+        let body = r#"{"type":"catalog","id":8,"artists":[],"collections":[]}"#;
+        let message = AddonMessage::Catalog {
+            id: 8,
+            artists: vec![],
+            collections: vec![],
+        };
+        assert_eq!(encode_frame(&message).unwrap(), framed(body));
+        assert_eq!(decode_addon(body.as_bytes()).unwrap(), message);
+        assert!(decode_addon(br#"{"type":"catalog","id":8,"artists":[]}"#).is_err());
+        assert!(decode_addon(br#"{"type":"results","id":7,"tracks":[],"artists":[]}"#).is_err());
+    }
+
+    #[test]
     fn results_golden_frame_carries_the_documented_track_fields() {
         let track = Track {
             id: "soundcloud:tracks:123".into(),
@@ -666,6 +741,8 @@ mod tests {
             duration_ms: Some(215000),
             permalink: "https://soundcloud.com/uploader/night-drive".into(),
             artwork_url: Some("https://i1.sndcdn.com/artworks-abc-large.jpg".into()),
+            release_date: None,
+            upload_date: None,
         };
         let message = AddonMessage::Results {
             id: 5,
@@ -694,7 +771,7 @@ mod tests {
         assert!(
             encode_frame(&AddonMessage::Results {
                 id: 1,
-                tracks: fifty
+                tracks: fifty,
             })
             .is_ok()
         );
@@ -703,7 +780,7 @@ mod tests {
         assert_eq!(
             encode_frame(&AddonMessage::Results {
                 id: 1,
-                tracks: over
+                tracks: over,
             }),
             Err(FrameError::Malformed)
         );
@@ -718,6 +795,8 @@ mod tests {
             duration_ms: None,
             permalink: "https://soundcloud.com/a/t".into(),
             artwork_url: None,
+            release_date: None,
+            upload_date: None,
         }
     }
 
@@ -748,6 +827,59 @@ mod tests {
                 format!(r#"{{"type":"error","id":1,"code":"{name}"}}"#)
             );
             assert_eq!(decode_addon(body.as_bytes()).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn days_go_only_to_a_banana_that_names_them_and_in_every_answer_with_tracks() {
+        for (features, reads) in [
+            (Some("artists releaseDate trackDates"), true),
+            (Some("trackDates"), true),
+            (Some("artists releaseDate"), false),
+            (Some("trackDatesLater"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(reads_track_dates(features), reads, "{features:?}");
+        }
+        let track = |release: Option<&str>, upload: Option<&str>| Track {
+            release_date: release.map(str::to_owned),
+            upload_date: upload.map(str::to_owned),
+            ..slim_track()
+        };
+        let messages = |tracks: Vec<Track>| {
+            [
+                AddonMessage::Results {
+                    id: 1,
+                    tracks: tracks.clone(),
+                },
+                AddonMessage::ArtistTracks {
+                    id: 1,
+                    tracks: tracks.clone(),
+                    next: None,
+                    incomplete: false,
+                },
+                AddonMessage::Library {
+                    id: 1,
+                    tracks,
+                    collections: Vec::new(),
+                    artists: Vec::new(),
+                    next: None,
+                    incomplete: false,
+                },
+            ]
+        };
+        let dated = messages(vec![
+            track(Some("2003-06-02"), None),
+            track(None, Some("2007-09-22")),
+        ]);
+        let plain = messages(vec![slim_track(), slim_track()]);
+        for (dated, plain) in dated.into_iter().zip(plain) {
+            let body = serde_json::to_string(&dated).unwrap();
+            assert!(body.contains(r#""releaseDate":"2003-06-02""#));
+            assert!(body.contains(r#""uploadDate":"2007-09-22""#));
+            assert_eq!(dated.without_track_dates(), plain);
+            assert!(!serde_json::to_string(&plain).unwrap().contains("Date"));
         }
     }
 
