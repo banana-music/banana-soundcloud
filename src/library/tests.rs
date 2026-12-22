@@ -17,7 +17,7 @@ type Hook = Box<dyn Fn()>;
 struct Fake {
     replies: Rc<RefCell<VecDeque<(u16, String)>>>,
     seen: Rc<RefCell<Vec<(bool, String)>>>,
-    /// Runs while a signed-in request is on its way.
+    /// Runs while a signed-in request, or one for the songs missing from a playlist, is on its way.
     during: Rc<RefCell<Option<Hook>>>,
 }
 
@@ -67,6 +67,11 @@ impl Http for Fake {
         _accept: &str,
         _max_bytes: usize,
     ) -> Result<HttpResponse, HttpError> {
+        if url.contains("/tracks?ids=")
+            && let Some(hook) = self.during.borrow().as_ref()
+        {
+            hook();
+        }
         self.answer(false, url)
     }
 
@@ -225,6 +230,38 @@ fn only_the_accounts_own_private_playlist_is_opened_with_the_session() {
 }
 
 #[test]
+fn a_private_playlist_whose_songs_arrive_after_a_sign_out_is_thrown_away() {
+    for paged in [false, true] {
+        let stubs = playlist(2, "private").replace(r#""tracks":[]"#, r#""tracks":[{"id":10}]"#);
+        let (mut cloud, http) = signed_in(vec![
+            page(&[playlist(2, "private")], None),
+            stubs,
+            format!("[{}]", track(10, "public")),
+        ]);
+        cloud.library(LibraryList::Playlists, None).unwrap();
+        let (account, seen) = (cloud.account(), Rc::clone(&http.seen));
+        *http.during.borrow_mut() = Some(Box::new(move || {
+            // Only once the playlist itself has arrived.
+            if seen
+                .borrow()
+                .iter()
+                .any(|(_, url)| url.contains("/playlists/2?"))
+            {
+                account.sign_out();
+            }
+        }));
+        let link = "https://soundcloud.com/nate/sets/Mix-2";
+        let failure = if paged {
+            cloud.artist_tracks(link, None).unwrap_err()
+        } else {
+            cloud.collection(link).unwrap_err()
+        };
+        assert_eq!(failure.code, ErrorCode::SignedOut);
+        assert_eq!(http.api().len(), 3);
+    }
+}
+
+#[test]
 fn a_private_playlists_secret_never_leaves_the_add_on_and_it_still_opens() {
     let secret = |sharing: &str| {
         playlist(2, sharing)
@@ -261,6 +298,8 @@ fn a_cursor_of_another_list_or_account_or_a_made_up_one_is_refused_without_a_req
         "following~7~offset=1",
         "likedPlaylists~7~offset=1",
         "7~nate~offset=1",
+        "likes~7~offset=1&_method=DELETE",
+        "likes~7~offset=1&oauth_token=z",
     ] {
         let failure = cloud.library(LibraryList::Likes, Some(bad)).unwrap_err();
         assert_eq!(failure.code, ErrorCode::Unsupported, "{bad}");
@@ -273,6 +312,7 @@ fn a_pointer_that_cannot_be_followed_cuts_the_list_short_and_says_so() {
     for next in [
         "https://evil.test/users/7/followings?offset=1",
         "https://api-v2.soundcloud.com/users/8/followings?offset=1",
+        "https://api-v2.soundcloud.com/users/7/followings?offset=1&oauth_token=z",
         "https://api-v2.soundcloud.com/users/7/followings?linked_partitioning=1&offset=0&limit=30",
         "",
     ] {

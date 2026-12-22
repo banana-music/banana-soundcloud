@@ -4,7 +4,7 @@
 //! assets, kept in memory only, and refreshed once when the API answers 401 or 403. Every answer is mapped to the
 //! add-on's `Track` shape. No audio is fetched: Banana plays each track through SoundCloud's official Widget.
 
-use crate::library::{Account, is_private};
+use crate::library::{Account, Session, is_private};
 use crate::protocol::{
     AccountToken, AddonMessage, Artist, Collection, CollectionKind, CollectionSummary, ErrorCode,
     MAX_COLLECTIONS, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track,
@@ -713,11 +713,12 @@ impl<H: Http> SoundCloud<H> {
         let col_ref =
             parse_collection_ref(raw).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
         let deadline = Instant::now() + self.budget;
-        let value = self.playlist(col_ref, deadline)?;
+        let (value, session) = self.playlist(col_ref, deadline)?;
         let collection = map_collection(&value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
         let raw_tracks = playlist_entries(&value);
         let (tracks, _) =
             self.entries_to_tracks(&raw_tracks[..raw_tracks.len().min(MAX_TRACKS)], deadline);
+        self.still_signed_in(session.as_ref())?;
         Ok((collection, tracks))
     }
 
@@ -737,7 +738,7 @@ impl<H: Http> SoundCloud<H> {
             }
             None => 0,
         };
-        let value = self.playlist(col_ref, deadline)?;
+        let (value, session) = self.playlist(col_ref, deadline)?;
         let entries = playlist_entries(&value);
         // A place past the end is where the list ended, also when the release has become shorter since.
         if offset >= entries.len() {
@@ -745,6 +746,7 @@ impl<H: Http> SoundCloud<H> {
         }
         let end = entries.len().min(offset + RELEASE_PAGE);
         let (tracks, hydrate_failed) = self.entries_to_tracks(&entries[offset..end], deadline);
+        self.still_signed_in(session.as_ref())?;
         // A page whose songs could not be read fails as a whole, so Banana asks for it again and the list has no gap.
         if hydrate_failed {
             return Err(Failure::code(ErrorCode::Failed));
@@ -758,12 +760,17 @@ impl<H: Http> SoundCloud<H> {
     }
 
     /// The album or playlist a reference names, as SoundCloud gives it. One of the signed-in account's own private playlists,
-    /// which nobody else can read, is asked for with its session.
-    fn playlist(&mut self, col_ref: CollectionRef, deadline: Instant) -> Result<Value, Failure> {
+    /// which nobody else can read, is asked for with its session, and that session comes back with it.
+    fn playlist(
+        &mut self,
+        col_ref: CollectionRef,
+        deadline: Instant,
+    ) -> Result<(Value, Option<Arc<Session>>), Failure> {
         let private = match &col_ref {
             CollectionRef::Id(id) => self.account.private_set(Some(*id), None),
             CollectionRef::Permalink(link) => self.account.private_set(None, Some(link)),
         };
+        let session = private.as_ref().map(|(session, _)| Arc::clone(session));
         let body = match col_ref {
             _ if private.is_some() => {
                 let (session, id) = private.expect("checked");
@@ -790,7 +797,17 @@ impl<H: Http> SoundCloud<H> {
         if value.get("kind").and_then(Value::as_str) != Some("playlist") {
             return Err(Failure::code(ErrorCode::Unsupported));
         }
-        Ok(value)
+        Ok((value, session))
+    }
+
+    /// Fails when `session` read a private playlist and its account signed out while the songs were still being read.
+    fn still_signed_in(&self, session: Option<&Arc<Session>>) -> Result<(), Failure> {
+        match session {
+            Some(session) if !self.account.is_current(session) => {
+                Err(Failure::code(ErrorCode::SignedOut))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The tracks of some entries of a playlist, in their order: the ones SoundCloud sent whole, and the others (it sends

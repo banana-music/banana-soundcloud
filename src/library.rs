@@ -87,7 +87,7 @@ impl Account {
         self.0.lock().expect("account state").session.clone()
     }
 
-    fn is_current(&self, session: &Arc<Session>) -> bool {
+    pub(crate) fn is_current(&self, session: &Arc<Session>) -> bool {
         self.0
             .lock()
             .expect("account state")
@@ -165,11 +165,18 @@ fn list_path(list: LibraryList, user_id: u64) -> String {
     format!("/users/{user_id}/{name}")
 }
 
+/// Whether a query holds only what SoundCloud's own pointers for these lists hold, so a cursor cannot add anything else to a
+/// request that carries the session.
+fn is_paging(query: &str) -> bool {
+    url::form_urlencoded::parse(query.as_bytes())
+        .all(|(name, _)| matches!(&*name, "offset" | "limit" | "linked_partitioning"))
+}
+
 /// The cursor of the page that starts at SoundCloud's `query`: the list, the account and that query. `None` when it is too
-/// long for Banana.
+/// long for Banana or asks for more than a page.
 fn library_cursor(list: LibraryList, user_id: u64, query: &str) -> Option<String> {
     let cursor = format!("{}~{user_id}~{query}", list.word());
-    (cursor.len() <= MAX_CURSOR_BYTES).then_some(cursor)
+    (cursor.len() <= MAX_CURSOR_BYTES && is_paging(query)).then_some(cursor)
 }
 
 /// The query a cursor stands for, or `None` for one that was made for another list or another account, or that this add-on
@@ -180,7 +187,7 @@ fn parse_library_cursor(cursor: &str, list: LibraryList, user_id: u64) -> Option
         .strip_prefix('~')?
         .strip_prefix(&user_id.to_string())?
         .strip_prefix('~')?;
-    if query.is_empty() || cursor.len() > MAX_CURSOR_BYTES {
+    if query.is_empty() || cursor.len() > MAX_CURSOR_BYTES || !is_paging(query) {
         return None;
     }
     let path = list_path(list, user_id);
