@@ -950,8 +950,7 @@ impl CatalogSearch {
         let mut artists = Vec::new();
         let mut albums = Vec::new();
         let mut playlists = Vec::new();
-        let mut completed = 0;
-        let mut failed = 0;
+        let mut answered = false;
         let mut first_failure = None;
         while let Ok((finished, result)) =
             results.recv_timeout(cutoff.saturating_duration_since(Instant::now()))
@@ -959,26 +958,23 @@ impl CatalogSearch {
             if finished > cutoff {
                 continue;
             }
-            completed += 1;
             match result {
-                Ok(items) => match items {
-                    CatalogReply::Artists(items) => artists = items,
-                    CatalogReply::Albums(items) => albums = items,
-                    CatalogReply::Playlists(items) => playlists = items,
-                },
+                Ok(items) => {
+                    answered = true;
+                    match items {
+                        CatalogReply::Artists(items) => artists = items,
+                        CatalogReply::Albums(items) => albums = items,
+                        CatalogReply::Playlists(items) => playlists = items,
+                    }
+                }
                 Err(failure) => {
-                    failed += 1;
                     first_failure.get_or_insert(failure);
                 }
             }
         }
-        if failed == self.workers.len()
-            && let Some(failure) = first_failure
-        {
-            return Err(failure);
-        }
-        if completed == 0 {
-            return Err(Failure::code(ErrorCode::Failed));
+        // Without one good answer, empty lists would say that nothing was found.
+        if !answered {
+            return Err(first_failure.unwrap_or_else(|| Failure::code(ErrorCode::Failed)));
         }
 
         // Share the ten slots between albums and playlists while keeping each endpoint's order.
@@ -2048,6 +2044,40 @@ mod tests {
         assert_eq!(two_failures["artists"], serde_json::json!([]));
         assert_eq!(two_failures["collections"], partial["collections"]);
         let failure = catalog_reply(3).unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Offline);
+    }
+
+    #[derive(Clone)]
+    struct StalledHttp;
+
+    impl Http for StalledHttp {
+        fn get(
+            &self,
+            url: &str,
+            _: Duration,
+            _: &str,
+            _: usize,
+        ) -> Result<HttpResponse, HttpError> {
+            if !url.contains("/search/users?") {
+                return Err(HttpError::Network);
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            Ok(HttpResponse {
+                status: 200,
+                retry_after: None,
+                body: br#"{"collection":[]}"#.to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_catalog_with_no_answer_in_time_says_why_instead_of_nothing_found() {
+        let cloud = SoundCloud::new(StalledHttp);
+        *cloud.client_id.lock().unwrap() = Some("a".repeat(32));
+        let catalog = CatalogSearch::new(&cloud).unwrap();
+        let failure = catalog
+            .search(&cloud, 7, "x", Instant::now() + Duration::from_millis(200))
+            .unwrap_err();
         assert_eq!(failure.code, ErrorCode::Offline);
     }
 
