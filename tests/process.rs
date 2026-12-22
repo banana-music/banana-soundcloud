@@ -6,7 +6,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks"],"name":"SoundCloud (unofficial)"}"#;
 
-const WINDOW_HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account"],"name":"SoundCloud (unofficial)"}"#;
+const WINDOW_HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account","library"],"name":"SoundCloud (unofficial)"}"#;
 
 fn start() -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-soundcloud"))
@@ -70,6 +70,12 @@ fn account_frames_are_answered_when_the_host_offers_the_sign_in_window() {
         r#"{"type":"hello","protocol":1,"banana":"0.2.0","signInWindow":true}"#,
     );
     assert_eq!(recv(&mut stdout), WINDOW_HELLO_REPLY);
+    // Without an account there is nothing to list, and no request leaves the add-on.
+    send(&mut stdin, r#"{"type":"library","id":9,"list":"likes"}"#);
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"error","id":9,"code":"signedOut"}"#
+    );
     // Before a token verifies, status and signIn say signed out and point back at the window.
     send(&mut stdin, r#"{"type":"account","id":1,"action":"status"}"#);
     assert_eq!(
