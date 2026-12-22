@@ -39,11 +39,11 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
     assert_eq!(value["schema"], 1);
     assert_eq!(value["id"], "soundcloud-web");
     assert_eq!(value["name"], "SoundCloud (unofficial)");
-    assert_eq!(value["version"], "0.2.0");
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(value["kind"], "provider");
     assert_eq!(
         value["description"],
-        "Searches and browses SoundCloud without an account."
+        "Search and browse SoundCloud, or sign in to view your library."
     );
     assert_eq!(value["disclaimer"], DISCLAIMER);
     assert_eq!(
