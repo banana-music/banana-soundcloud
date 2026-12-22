@@ -1199,12 +1199,24 @@ fn collection_artwork(value: &Value) -> Option<String> {
         })
 }
 
+/// The link of a playlist object. SoundCloud can end a private one's link in its secret (`/s-...`), which opens it for anyone.
+/// The secret is dropped here, so it never reaches Banana: the owner's session opens the playlist by its id instead.
+fn set_permalink(value: &Value) -> Option<String> {
+    let link = value.get("permalink_url")?.as_str()?;
+    canonical_set_permalink(link).or_else(|| {
+        let link = link.split(['?', '#']).next()?.trim_end_matches('/');
+        let (open, secret) = link.rsplit_once('/')?;
+        (is_private(value) && secret.starts_with("s-") && is_slug(secret))
+            .then(|| canonical_set_permalink(open))?
+    })
+}
+
 /// Maps one api-v2 playlist object to a `CollectionSummary`.
 pub fn map_collection_summary(value: &Value) -> Option<CollectionSummary> {
     let id = value.get("id").and_then(Value::as_u64)?;
     let title = clean_text(value.get("title")?.as_str()?)?;
     let artist = clean_text(value.get("user")?.get("username")?.as_str()?)?;
-    let permalink = canonical_set_permalink(value.get("permalink_url")?.as_str()?)?;
+    let permalink = set_permalink(value)?;
     let kind = map_collection_kind(value);
     let artwork_url = collection_artwork(value);
     let release_year = extract_release_year(value, kind);
@@ -1234,7 +1246,7 @@ pub fn map_collection(value: &Value) -> Option<Collection> {
         .get("permalink_url")
         .and_then(Value::as_str)
         .and_then(canonical_user_permalink);
-    let permalink = canonical_set_permalink(value.get("permalink_url")?.as_str()?)?;
+    let permalink = set_permalink(value)?;
     let kind = map_collection_kind(value);
     let artwork_url = collection_artwork(value);
     let description = value

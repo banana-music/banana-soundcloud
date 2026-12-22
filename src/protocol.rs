@@ -340,8 +340,8 @@ pub enum ErrorCode {
     NotFound,
     Unsupported,
     Failed,
-    /// Nobody is signed in, or SoundCloud no longer takes the session. Sent only in answer to `library`, because a Banana
-    /// that does not know it would stop the add-on.
+    /// Nobody is signed in, or SoundCloud no longer takes the session. Sent only in answer to `library`, or when a
+    /// private playlist that `library` listed is opened: a Banana that does not know the code would stop the add-on.
     SignedOut,
 }
 

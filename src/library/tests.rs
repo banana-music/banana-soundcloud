@@ -225,6 +225,31 @@ fn only_the_accounts_own_private_playlist_is_opened_with_the_session() {
 }
 
 #[test]
+fn a_private_playlists_secret_never_leaves_the_add_on_and_it_still_opens() {
+    let secret = |sharing: &str| {
+        playlist(2, sharing)
+            .replace("sets/Mix-2", "sets/Mix-2/s-AbC123")
+            .replace(
+                r#""tracks":[]"#,
+                &format!(r#""tracks":[{}]"#, track(10, "public")),
+            )
+    };
+    let (mut cloud, http) = signed_in(vec![
+        page(&[secret("private"), secret("public")], None),
+        secret("private"),
+    ]);
+    let own = cloud.library(LibraryList::Playlists, None).unwrap();
+    // Only a private playlist's link is read this way.
+    assert_eq!(own.collections.len(), 1);
+    let link = "https://soundcloud.com/nate/sets/Mix-2";
+    assert_eq!(own.collections[0].permalink, link);
+    let (opened, tracks) = cloud.collection(link).unwrap();
+    assert_eq!((opened.permalink.as_str(), tracks.len()), (link, 1));
+    let asked = http.api();
+    assert!(asked[1].0 && asked[1].1.starts_with("/playlists/2?client_id="));
+}
+
+#[test]
 fn a_cursor_of_another_list_or_account_or_a_made_up_one_is_refused_without_a_request() {
     let (mut cloud, http) = signed_in(Vec::new());
     for bad in [
