@@ -23,7 +23,9 @@ pub const MAX_QUERY_BYTES: usize = 120;
 /// A pasted URL or browse reference, in bytes.
 pub const MAX_URL_BYTES: usize = 500;
 /// The capabilities this add-on declares, in the order the hello frame lists them.
-pub const CAPABILITIES: [&str; 4] = ["search", "resolve", "browse", "account"];
+pub const CAPABILITIES: [&str; 5] = ["search", "resolve", "browse", "browseTracks", "account"];
+/// The longest cursor for a page of an artist's tracks, in bytes. Banana refuses a longer one.
+pub const MAX_CURSOR_BYTES: usize = 400;
 /// The most account token bytes the add-on will accept.
 pub const MAX_ACCOUNT_TOKEN_BYTES: usize = 4096;
 
@@ -107,6 +109,15 @@ pub enum HostMessage {
         id: u32,
         #[serde(rename = "ref")]
         target: String,
+    },
+    /// One page of all an artist's tracks, newest first. `cursor` is absent for the first page and otherwise the `next` of
+    /// the page before. Sent only because the hello listed `browseTracks`.
+    ArtistTracks {
+        id: u32,
+        #[serde(rename = "ref")]
+        target: String,
+        #[serde(default)]
+        cursor: Option<String>,
     },
     Shutdown,
 }
@@ -237,6 +248,17 @@ pub enum AddonMessage {
         collection: Collection,
         tracks: Vec<Track>,
     },
+    /// A page of an artist's tracks. `next` is where the page after it starts, and is left out after the last page.
+    ArtistTracks {
+        id: u32,
+        tracks: Vec<Track>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+        /// True when the list goes on past what this add-on could reach, so the page does not take a missing `next` for the
+        /// end. Left out when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        incomplete: bool,
+    },
     /// Account state. `signInWindow: true` is sent only when the host hello had it, and only with `signedIn: false`.
     Account {
         id: u32,
@@ -287,6 +309,15 @@ impl AddonMessage {
                 ..
             } => tracks.len() <= MAX_TRACKS && collections.len() <= MAX_COLLECTIONS,
             Self::Collection { tracks, .. } => tracks.len() <= MAX_TRACKS,
+            Self::ArtistTracks { tracks, next, .. } => {
+                tracks.len() <= MAX_TRACKS
+                    && next.as_ref().is_none_or(|next| {
+                        (1..=MAX_CURSOR_BYTES).contains(&next.len())
+                            && next.bytes().all(|b| {
+                                b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\'')
+                            })
+                    })
+            }
             Self::Account {
                 signed_in,
                 display,
@@ -335,6 +366,18 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("resolve") => &["type", "id", "url"],
         Some("artist") => &["type", "id", "ref"],
         Some("collection") => &["type", "id", "ref"],
+        Some("artistTracks") => {
+            // The cursor is left out of the first page's request, so both shapes are exact.
+            let has_cursor = object.contains_key("cursor");
+            if object.len() != if has_cursor { 4 } else { 3 }
+                || !object
+                    .keys()
+                    .all(|k| ["type", "id", "ref", "cursor"].contains(&k.as_str()))
+            {
+                return Err(FrameError::Malformed);
+            }
+            return serde_json::from_value(value).map_err(|_| FrameError::Malformed);
+        }
         Some("shutdown") => &["type"],
         _ => return Err(FrameError::Malformed),
     };
@@ -524,7 +567,7 @@ mod tests {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             name: Some("SoundCloud (unofficial)".into()),
         };
-        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","account"],"name":"SoundCloud (unofficial)"}"#;
+        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account"],"name":"SoundCloud (unofficial)"}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
         assert_eq!(decode_addon(expected_body.as_bytes()).unwrap(), message);
         // Name is optional.
@@ -716,6 +759,87 @@ mod tests {
 
     #[test]
     fn artist_and_collection_golden_frames_round_trip() {
+        let tracks_first =
+            r#"{"type":"artistTracks","id":13,"ref":"https://soundcloud.com/uploader"}"#;
+        assert_eq!(
+            decode_host(tracks_first.as_bytes()).unwrap(),
+            HostMessage::ArtistTracks {
+                id: 13,
+                target: "https://soundcloud.com/uploader".into(),
+                cursor: None,
+            }
+        );
+        let tracks_next = r#"{"type":"artistTracks","id":14,"ref":"https://soundcloud.com/uploader","cursor":"99~offset=1"}"#;
+        assert_eq!(
+            decode_host(tracks_next.as_bytes()).unwrap(),
+            HostMessage::ArtistTracks {
+                id: 14,
+                target: "https://soundcloud.com/uploader".into(),
+                cursor: Some("99~offset=1".into()),
+            }
+        );
+        for bad in [
+            r#"{"type":"artistTracks","id":13}"#,
+            r#"{"type":"artistTracks","id":13,"ref":"x","extra":1}"#,
+            r#"{"type":"artistTracks","id":13,"ref":"x","cursor":"a","extra":1}"#,
+            r#"{"type":"artistTracks","id":13,"ref":"x","cursor":7}"#,
+        ] {
+            assert_eq!(
+                decode_host(bad.as_bytes()),
+                Err(FrameError::Malformed),
+                "{bad}"
+            );
+        }
+        let page = AddonMessage::ArtistTracks {
+            id: 13,
+            tracks: Vec::new(),
+            next: Some("99~offset=1".into()),
+            incomplete: false,
+        };
+        let frame = encode_frame(&page).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&frame[4..]).unwrap(),
+            r#"{"type":"artistTracks","id":13,"tracks":[],"next":"99~offset=1"}"#
+        );
+        assert_eq!(decode_addon(&frame[4..]).unwrap(), page);
+        let last = AddonMessage::ArtistTracks {
+            id: 14,
+            tracks: Vec::new(),
+            next: None,
+            incomplete: false,
+        };
+        let frame = encode_frame(&last).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&frame[4..]).unwrap(),
+            r#"{"type":"artistTracks","id":14,"tracks":[]}"#
+        );
+        let cut = AddonMessage::ArtistTracks {
+            id: 15,
+            tracks: Vec::new(),
+            next: None,
+            incomplete: true,
+        };
+        let frame = encode_frame(&cut).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&frame[4..]).unwrap(),
+            r#"{"type":"artistTracks","id":15,"tracks":[],"incomplete":true}"#
+        );
+        assert_eq!(decode_addon(&frame[4..]).unwrap(), cut);
+        for bad in [
+            r#"{"type":"artistTracks","id":13,"tracks":[],"next":""}"#,
+            r#"{"type":"artistTracks","id":13,"tracks":[],"next":"a b"}"#,
+        ] {
+            assert_eq!(
+                decode_addon(bad.as_bytes()),
+                Err(FrameError::Malformed),
+                "{bad}"
+            );
+        }
+        let long = format!(
+            r#"{{"type":"artistTracks","id":13,"tracks":[],"next":"{}"}}"#,
+            "a".repeat(MAX_CURSOR_BYTES + 1)
+        );
+        assert_eq!(decode_addon(long.as_bytes()), Err(FrameError::Malformed));
         let artist_req = r#"{"type":"artist","id":11,"ref":"https://soundcloud.com/uploader"}"#;
         assert_eq!(
             decode_host(artist_req.as_bytes()).unwrap(),
