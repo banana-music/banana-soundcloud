@@ -59,7 +59,14 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
     assert_eq!(provider["executable"], "bin/banana-soundcloud.exe");
     assert_eq!(
         provider["capabilities"],
-        serde_json::json!(["search", "resolve", "browse", "browseTracks", "account"])
+        serde_json::json!([
+            "search",
+            "catalogSearch",
+            "resolve",
+            "browse",
+            "browseTracks",
+            "account"
+        ])
     );
 }
 
@@ -112,7 +119,15 @@ fn manifest_text_and_paths_follow_the_host_limits() {
     assert!(capabilities.iter().all(|c| {
         matches!(
             c.as_str(),
-            Some("search" | "resolve" | "browse" | "browseTracks" | "play" | "account")
+            Some(
+                "search"
+                    | "catalogSearch"
+                    | "resolve"
+                    | "browse"
+                    | "browseTracks"
+                    | "play"
+                    | "account"
+            )
         )
     }));
 }

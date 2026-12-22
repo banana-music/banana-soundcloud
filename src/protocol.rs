@@ -22,8 +22,17 @@ pub const MAX_COLLECTIONS: usize = 50;
 pub const MAX_QUERY_BYTES: usize = 120;
 /// A pasted URL or browse reference, in bytes.
 pub const MAX_URL_BYTES: usize = 500;
+/// The limit for each optional list in a search answer.
+pub const MAX_CATALOG_RESULTS: usize = 10;
 /// The capabilities this add-on declares, in the order the hello frame lists them.
-pub const CAPABILITIES: [&str; 5] = ["search", "resolve", "browse", "browseTracks", "account"];
+pub const CAPABILITIES: [&str; 6] = [
+    "search",
+    "catalogSearch",
+    "resolve",
+    "browse",
+    "browseTracks",
+    "account",
+];
 /// The longest cursor for a page of an artist's tracks, in bytes. Banana refuses a longer one.
 pub const MAX_CURSOR_BYTES: usize = 400;
 /// The most account token bytes the add-on will accept.
@@ -83,6 +92,10 @@ pub enum HostMessage {
         sign_in_window: bool,
     },
     Search {
+        id: u32,
+        query: String,
+    },
+    CatalogSearch {
         id: u32,
         query: String,
     },
@@ -244,6 +257,11 @@ pub enum AddonMessage {
         id: u32,
         tracks: Vec<Track>,
     },
+    Catalog {
+        id: u32,
+        artists: Vec<Artist>,
+        collections: Vec<CollectionSummary>,
+    },
     Artist {
         id: u32,
         artist: Artist,
@@ -305,15 +323,20 @@ pub fn reads_track_dates(features: Option<&str>) -> bool {
 impl AddonMessage {
     /// The message as a Banana that does not read `trackDates` takes it.
     pub fn without_track_dates(mut self) -> Self {
-        if let Self::Results { tracks, .. }
-        | Self::Artist { tracks, .. }
-        | Self::Collection { tracks, .. }
-        | Self::ArtistTracks { tracks, .. } = &mut self
-        {
-            for track in tracks {
-                track.release_date = None;
-                track.upload_date = None;
-            }
+        // Every kind is named, so a new answer with songs does not compile until it is sorted here too.
+        let tracks = match &mut self {
+            Self::Results { tracks, .. }
+            | Self::Artist { tracks, .. }
+            | Self::Collection { tracks, .. }
+            | Self::ArtistTracks { tracks, .. } => tracks,
+            Self::Hello { .. }
+            | Self::Catalog { .. }
+            | Self::Account { .. }
+            | Self::Error { .. } => return self,
+        };
+        for track in tracks {
+            track.release_date = None;
+            track.upload_date = None;
         }
         self
     }
@@ -334,6 +357,11 @@ impl AddonMessage {
                     && name.as_ref().is_none_or(|n| n.chars().count() <= 60)
             }
             Self::Results { tracks, .. } => tracks.len() <= MAX_TRACKS,
+            Self::Catalog {
+                artists,
+                collections,
+                ..
+            } => artists.len() <= MAX_CATALOG_RESULTS && collections.len() <= MAX_CATALOG_RESULTS,
             Self::Artist {
                 tracks,
                 collections,
@@ -393,7 +421,7 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         }
         Some("accountToken") => &["type", "id", "token"],
         Some("account") => &["type", "id", "action"],
-        Some("search") => &["type", "id", "query"],
+        Some("search" | "catalogSearch") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
         Some("artist") => &["type", "id", "ref"],
         Some("collection") => &["type", "id", "ref"],
@@ -598,7 +626,7 @@ mod tests {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             name: Some("SoundCloud (unofficial)".into()),
         };
-        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account"],"name":"SoundCloud (unofficial)"}"#;
+        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","catalogSearch","resolve","browse","browseTracks","account"],"name":"SoundCloud (unofficial)"}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
         assert_eq!(decode_addon(expected_body.as_bytes()).unwrap(), message);
         // Name is optional.
@@ -611,6 +639,27 @@ mod tests {
                 name: None
             }
         );
+    }
+
+    #[test]
+    fn catalog_uses_a_separate_request_and_both_reply_lists_are_required() {
+        assert_eq!(
+            decode_host(br#"{"type":"catalogSearch","id":8,"query":"inoqx"}"#).unwrap(),
+            HostMessage::CatalogSearch {
+                id: 8,
+                query: "inoqx".into()
+            }
+        );
+        let body = r#"{"type":"catalog","id":8,"artists":[],"collections":[]}"#;
+        let message = AddonMessage::Catalog {
+            id: 8,
+            artists: vec![],
+            collections: vec![],
+        };
+        assert_eq!(encode_frame(&message).unwrap(), framed(body));
+        assert_eq!(decode_addon(body.as_bytes()).unwrap(), message);
+        assert!(decode_addon(br#"{"type":"catalog","id":8,"artists":[]}"#).is_err());
+        assert!(decode_addon(br#"{"type":"results","id":7,"tracks":[],"artists":[]}"#).is_err());
     }
 
     #[test]
@@ -653,7 +702,7 @@ mod tests {
         assert!(
             encode_frame(&AddonMessage::Results {
                 id: 1,
-                tracks: fifty
+                tracks: fifty,
             })
             .is_ok()
         );
@@ -662,7 +711,7 @@ mod tests {
         assert_eq!(
             encode_frame(&AddonMessage::Results {
                 id: 1,
-                tracks: over
+                tracks: over,
             }),
             Err(FrameError::Malformed)
         );
