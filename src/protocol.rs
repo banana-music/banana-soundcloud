@@ -25,15 +25,16 @@ pub const MAX_URL_BYTES: usize = 500;
 /// The limit for each optional list in a search answer.
 pub const MAX_CATALOG_RESULTS: usize = 10;
 /// The capabilities this add-on declares, in the order the hello frame lists them.
-pub const CAPABILITIES: [&str; 6] = [
+pub const CAPABILITIES: [&str; 7] = [
     "search",
     "catalogSearch",
     "resolve",
     "browse",
     "browseTracks",
     "account",
+    "library",
 ];
-/// The longest cursor for a page of an artist's tracks, in bytes. Banana refuses a longer one.
+/// The longest cursor for a page of a list, in bytes. Banana refuses a longer one.
 pub const MAX_CURSOR_BYTES: usize = 400;
 /// The most account token bytes the add-on will accept.
 pub const MAX_ACCOUNT_TOKEN_BYTES: usize = 4096;
@@ -132,7 +133,41 @@ pub enum HostMessage {
         #[serde(default)]
         cursor: Option<String>,
     },
+    /// One page of a list of the signed-in account. `cursor` works as in `artistTracks`. Sent only because the hello listed
+    /// `library`, and only while the account is signed in.
+    Library {
+        id: u32,
+        list: LibraryList,
+        #[serde(default)]
+        cursor: Option<String>,
+    },
     Shutdown,
+}
+
+/// A list of the signed-in account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LibraryList {
+    /// Liked songs.
+    Likes,
+    /// The account's own playlists and albums, private ones included.
+    Playlists,
+    /// Liked playlists and albums of others.
+    LikedPlaylists,
+    /// Followed artists.
+    Following,
+}
+
+impl LibraryList {
+    /// The word for it on the wire, which also starts its cursors.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Likes => "likes",
+            Self::Playlists => "playlists",
+            Self::LikedPlaylists => "likedPlaylists",
+            Self::Following => "following",
+        }
+    }
 }
 
 /// What the host asks about the account. `signIn` asks the add-on to start the window flow.
@@ -284,6 +319,21 @@ pub enum AddonMessage {
         #[serde(default, skip_serializing_if = "is_false")]
         incomplete: bool,
     },
+    /// A page of an account list, with `next` and `incomplete` as in `artistTracks`. `likes` fills `tracks`, `following` fills
+    /// `artists` and the playlist lists fill `collections`; the lists that are not the one asked for are left out.
+    Library {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tracks: Vec<Track>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        collections: Vec<CollectionSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artists: Vec<Artist>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        incomplete: bool,
+    },
     /// Account state. `signInWindow: true` is sent only when the host hello had it, and only with `signedIn: false`.
     Account {
         id: u32,
@@ -309,6 +359,17 @@ pub enum ErrorCode {
     NotFound,
     Unsupported,
     Failed,
+    /// Nobody is signed in, or SoundCloud no longer takes the session. Sent only in answer to `library`, or when a
+    /// private playlist that `library` listed is opened: a Banana that does not know the code would stop the add-on.
+    SignedOut,
+}
+
+/// Whether Banana takes `next` as a cursor.
+fn is_cursor(next: &str) -> bool {
+    (1..=MAX_CURSOR_BYTES).contains(&next.len())
+        && next
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\''))
 }
 
 /// The variable that names the optional fields this Banana reads, and the word for the days of a track.
@@ -328,7 +389,8 @@ impl AddonMessage {
             Self::Results { tracks, .. }
             | Self::Artist { tracks, .. }
             | Self::Collection { tracks, .. }
-            | Self::ArtistTracks { tracks, .. } => tracks,
+            | Self::ArtistTracks { tracks, .. }
+            | Self::Library { tracks, .. } => tracks,
             Self::Hello { .. }
             | Self::Catalog { .. }
             | Self::Account { .. }
@@ -369,13 +431,19 @@ impl AddonMessage {
             } => tracks.len() <= MAX_TRACKS && collections.len() <= MAX_COLLECTIONS,
             Self::Collection { tracks, .. } => tracks.len() <= MAX_TRACKS,
             Self::ArtistTracks { tracks, next, .. } => {
+                tracks.len() <= MAX_TRACKS && next.as_deref().is_none_or(is_cursor)
+            }
+            Self::Library {
+                tracks,
+                collections,
+                artists,
+                next,
+                ..
+            } => {
                 tracks.len() <= MAX_TRACKS
-                    && next.as_ref().is_none_or(|next| {
-                        (1..=MAX_CURSOR_BYTES).contains(&next.len())
-                            && next.bytes().all(|b| {
-                                b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\'')
-                            })
-                    })
+                    && collections.len() <= MAX_COLLECTIONS
+                    && artists.len() <= MAX_COLLECTIONS
+                    && next.as_deref().is_none_or(is_cursor)
             }
             Self::Account {
                 signed_in,
@@ -425,13 +493,14 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("resolve") => &["type", "id", "url"],
         Some("artist") => &["type", "id", "ref"],
         Some("collection") => &["type", "id", "ref"],
-        Some("artistTracks") => {
+        Some(kind @ ("artistTracks" | "library")) => {
             // The cursor is left out of the first page's request, so both shapes are exact.
             let has_cursor = object.contains_key("cursor");
+            let what = if kind == "library" { "list" } else { "ref" };
             if object.len() != if has_cursor { 4 } else { 3 }
                 || !object
                     .keys()
-                    .all(|k| ["type", "id", "ref", "cursor"].contains(&k.as_str()))
+                    .all(|k| ["type", "id", what, "cursor"].contains(&k.as_str()))
             {
                 return Err(FrameError::Malformed);
             }
@@ -626,7 +695,7 @@ mod tests {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             name: Some("SoundCloud (unofficial)".into()),
         };
-        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","catalogSearch","resolve","browse","browseTracks","account"],"name":"SoundCloud (unofficial)"}"#;
+        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","catalogSearch","resolve","browse","browseTracks","account","library"],"name":"SoundCloud (unofficial)"}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
         assert_eq!(decode_addon(expected_body.as_bytes()).unwrap(), message);
         // Name is optional.
@@ -786,7 +855,15 @@ mod tests {
                 },
                 AddonMessage::ArtistTracks {
                     id: 1,
+                    tracks: tracks.clone(),
+                    next: None,
+                    incomplete: false,
+                },
+                AddonMessage::Library {
+                    id: 1,
                     tracks,
+                    collections: Vec::new(),
+                    artists: Vec::new(),
                     next: None,
                     incomplete: false,
                 },
@@ -884,6 +961,69 @@ mod tests {
         let mut reader = FrameReader::new(empty.as_slice(), MAX_TO_ADDON);
         let body = reader.next_frame().unwrap().unwrap();
         assert_eq!(decode_host(&body), Err(FrameError::Malformed));
+    }
+
+    #[test]
+    fn library_golden_frames_round_trip() {
+        for (word, list) in [
+            ("likes", LibraryList::Likes),
+            ("playlists", LibraryList::Playlists),
+            ("likedPlaylists", LibraryList::LikedPlaylists),
+            ("following", LibraryList::Following),
+        ] {
+            assert_eq!(list.word(), word);
+            let first = format!(r#"{{"type":"library","id":3,"list":"{word}"}}"#);
+            assert_eq!(
+                decode_host(first.as_bytes()).unwrap(),
+                HostMessage::Library {
+                    id: 3,
+                    list,
+                    cursor: None
+                }
+            );
+        }
+        let next = br#"{"type":"library","id":4,"list":"likes","cursor":"likes~7~offset=1"}"#;
+        assert!(matches!(
+            decode_host(next).unwrap(),
+            HostMessage::Library { cursor: Some(cursor), .. } if cursor == "likes~7~offset=1"
+        ));
+        for bad in [
+            r#"{"type":"library","id":3}"#,
+            r#"{"type":"library","id":3,"list":"reposts"}"#,
+            r#"{"type":"library","id":3,"ref":"likes"}"#,
+            r#"{"type":"library","id":3,"list":"likes","extra":1}"#,
+            r#"{"type":"library","id":3,"list":"likes","cursor":7}"#,
+        ] {
+            assert_eq!(decode_host(bad.as_bytes()), Err(FrameError::Malformed));
+        }
+
+        let page = |tracks: Vec<Track>, next: Option<&str>, incomplete| AddonMessage::Library {
+            id: 3,
+            tracks,
+            collections: Vec::new(),
+            artists: Vec::new(),
+            next: next.map(str::to_owned),
+            incomplete,
+        };
+        let body = |message: &AddonMessage| {
+            String::from_utf8(encode_frame(message).unwrap()[4..].to_vec()).unwrap()
+        };
+        assert_eq!(
+            body(&page(Vec::new(), None, false)),
+            r#"{"type":"library","id":3}"#
+        );
+        assert_eq!(
+            body(&page(vec![slim_track()], Some("likes~7~offset=1"), true)),
+            r#"{"type":"library","id":3,"tracks":[{"id":"soundcloud:tracks:1","title":"T","artist":"A","permalink":"https://soundcloud.com/a/t"}],"next":"likes~7~offset=1","incomplete":true}"#
+        );
+        assert!(encode_frame(&page(vec![slim_track(); 51], None, false)).is_err());
+        assert!(encode_frame(&page(Vec::new(), Some("a b"), false)).is_err());
+        let gone = AddonMessage::Error {
+            id: 3,
+            code: ErrorCode::SignedOut,
+            retry_after_ms: None,
+        };
+        assert_eq!(body(&gone), r#"{"type":"error","id":3,"code":"signedOut"}"#);
     }
 
     #[test]

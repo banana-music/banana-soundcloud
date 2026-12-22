@@ -4,8 +4,9 @@
 //! assets, kept in memory only, and refreshed once when the API answers 401 or 403. Every answer is mapped to the
 //! add-on's `Track` shape. No audio is fetched: Banana plays each track through SoundCloud's official Widget.
 
+use crate::library::{Account, Session, is_private};
 use crate::protocol::{
-    AddonMessage, Artist, Collection, CollectionKind, CollectionSummary, ErrorCode,
+    AccountToken, AddonMessage, Artist, Collection, CollectionKind, CollectionSummary, ErrorCode,
     MAX_CATALOG_RESULTS, MAX_COLLECTIONS, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track,
 };
 use serde_json::Value;
@@ -106,28 +107,85 @@ pub trait Http {
         accept: &str,
         max_bytes: usize,
     ) -> Result<HttpResponse, HttpError>;
+
+    /// The same for an address of SoundCloud's API that is read as the signed-in account. The session goes to
+    /// `https://api-v2.soundcloud.com` only: any other address is refused before a request is made, and no redirect is
+    /// followed.
+    fn get_signed_in(
+        &self,
+        url: &str,
+        timeout: Duration,
+        max_bytes: usize,
+        token: &AccountToken,
+    ) -> Result<HttpResponse, HttpError>;
 }
 
 /// HTTPS client for the public SoundCloud pages and API.
 #[derive(Clone, Debug)]
 pub struct RealHttp {
     agent: ureq::Agent,
+    /// Follows no redirect, which could carry the session to another host.
+    account: ureq::Agent,
 }
 
 impl Default for RealHttp {
     fn default() -> Self {
-        let agent = ureq::Agent::config_builder()
-            .https_only(true)
-            .max_redirects(3)
-            .max_response_header_size(32 * 1024)
-            // Keep a connection for each parallel search endpoint and one for browsing.
-            .max_idle_connections_per_host(5)
-            .http_status_as_error(false)
-            .user_agent(USER_AGENT)
-            .build()
-            .new_agent();
-        Self { agent }
+        let agent = |redirects| {
+            ureq::Agent::config_builder()
+                .https_only(true)
+                .max_redirects(redirects)
+                .max_response_header_size(32 * 1024)
+                // Keep a connection for each parallel search endpoint and one for browsing.
+                .max_idle_connections_per_host(5)
+                .http_status_as_error(false)
+                .user_agent(USER_AGENT)
+                .build()
+                .new_agent()
+        };
+        Self {
+            agent: agent(3),
+            account: agent(0),
+        }
     }
+}
+
+/// Whether the account's session may be sent to `url`: SoundCloud's API over HTTPS and nothing else.
+fn takes_session(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("api-v2.soundcloud.com")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+/// Reads a response whole, or fails when it is longer than `max_bytes`.
+fn read_response(
+    response: ureq::http::Response<ureq::Body>,
+    max_bytes: usize,
+) -> Result<HttpResponse, HttpError> {
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let mut body = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| HttpError::Network)?;
+    if body.len() > max_bytes {
+        return Err(HttpError::Protocol);
+    }
+    Ok(HttpResponse {
+        status,
+        retry_after,
+        body,
+    })
 }
 
 impl Http for RealHttp {
@@ -147,27 +205,36 @@ impl Http for RealHttp {
             .header("Accept", accept)
             .call()
             .map_err(|_| HttpError::Network)?;
-        let status = response.status().as_u16();
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let mut body = Vec::new();
-        response
-            .into_body()
-            .into_reader()
-            .take(max_bytes as u64 + 1)
-            .read_to_end(&mut body)
-            .map_err(|_| HttpError::Network)?;
-        if body.len() > max_bytes {
+        read_response(response, max_bytes)
+    }
+
+    fn get_signed_in(
+        &self,
+        url: &str,
+        timeout: Duration,
+        max_bytes: usize,
+        token: &AccountToken,
+    ) -> Result<HttpResponse, HttpError> {
+        let session = token.expose();
+        if !takes_session(url)
+            || !crate::protocol::is_account_token(session)
+            || session.contains(';')
+        {
             return Err(HttpError::Protocol);
         }
-        Ok(HttpResponse {
-            status,
-            retry_after,
-            body,
-        })
+        // The same two headers as the check that accepted this session (`verify_web_session`).
+        let response = self
+            .account
+            .get(url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .header("Accept", "application/json")
+            .header("Authorization", &format!("OAuth {session}"))
+            .header("Cookie", &format!("oauth_token={session}"))
+            .call()
+            .map_err(|_| HttpError::Network)?;
+        read_response(response, max_bytes)
     }
 }
 
@@ -175,8 +242,9 @@ impl Http for RealHttp {
 pub struct SoundCloud<H: Http> {
     http: H,
     client_id: Arc<Mutex<Option<String>>>,
-    budget: Duration,
+    pub(crate) budget: Duration,
     tracks: Arc<Mutex<TracksState>>,
+    pub(crate) account: Account,
 }
 
 /// What the add-on itself found out while listing an artist's tracks, shared by its workers. A cursor comes from the host
@@ -210,7 +278,13 @@ impl<H: Http> SoundCloud<H> {
             client_id: Arc::default(),
             budget: OPERATION_BUDGET,
             tracks: Arc::default(),
+            account: Account::default(),
         }
+    }
+
+    /// The account this client reads its library as, shared with every copy made by [`Self::share`].
+    pub fn account(&self) -> Account {
+        self.account.clone()
     }
 
     pub fn with_budget(mut self, budget: Duration) -> Self {
@@ -231,6 +305,7 @@ impl<H: Http> SoundCloud<H> {
             client_id: Arc::clone(&self.client_id),
             budget: self.budget,
             tracks: Arc::clone(&self.tracks),
+            account: self.account.clone(),
         }
     }
 
@@ -238,7 +313,7 @@ impl<H: Http> SoundCloud<H> {
         self.client_id(Instant::now() + budget).map(|_| ())
     }
 
-    fn client_id(&self, deadline: Instant) -> Result<String, Failure> {
+    pub(crate) fn client_id(&self, deadline: Instant) -> Result<String, Failure> {
         // Only discovery holds the lock across I/O. Requests using the id can run concurrently.
         let mut cached = self.client_id.lock().expect("client id cache");
         if let Some(id) = cached.as_ref() {
@@ -247,6 +322,14 @@ impl<H: Http> SoundCloud<H> {
         let id = self.discover(deadline)?;
         *cached = Some(id.clone());
         Ok(id)
+    }
+
+    /// Drops the web client id SoundCloud no longer takes, unless another worker already read a fresh one.
+    pub(crate) fn forget_client_id(&self, used: &str) {
+        let mut cached = self.client_id.lock().expect("client id cache");
+        if cached.as_deref() == Some(used) {
+            *cached = None;
+        }
     }
 
     /// Searches tracks for a 1 to 120 byte query. Tracks missing a title, uploader or canonical permalink are dropped.
@@ -640,11 +723,12 @@ impl<H: Http> SoundCloud<H> {
         let col_ref =
             parse_collection_ref(raw).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
         let deadline = Instant::now() + self.budget;
-        let value = self.playlist(col_ref, deadline)?;
+        let (value, session) = self.playlist(col_ref, deadline)?;
         let collection = map_collection(&value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
         let raw_tracks = playlist_entries(&value);
         let (tracks, _) =
             self.entries_to_tracks(&raw_tracks[..raw_tracks.len().min(MAX_TRACKS)], deadline);
+        self.still_signed_in(session.as_ref())?;
         Ok((collection, tracks))
     }
 
@@ -664,7 +748,7 @@ impl<H: Http> SoundCloud<H> {
             }
             None => 0,
         };
-        let value = self.playlist(col_ref, deadline)?;
+        let (value, session) = self.playlist(col_ref, deadline)?;
         let entries = playlist_entries(&value);
         // A place past the end is where the list ended, also when the release has become shorter since.
         if offset >= entries.len() {
@@ -672,6 +756,7 @@ impl<H: Http> SoundCloud<H> {
         }
         let end = entries.len().min(offset + RELEASE_PAGE);
         let (tracks, hydrate_failed) = self.entries_to_tracks(&entries[offset..end], deadline);
+        self.still_signed_in(session.as_ref())?;
         // A page whose songs could not be read fails as a whole, so Banana asks for it again and the list has no gap.
         if hydrate_failed {
             return Err(Failure::code(ErrorCode::Failed));
@@ -684,9 +769,23 @@ impl<H: Http> SoundCloud<H> {
         })
     }
 
-    /// The album or playlist a reference names, as SoundCloud gives it.
-    fn playlist(&mut self, col_ref: CollectionRef, deadline: Instant) -> Result<Value, Failure> {
+    /// The album or playlist a reference names, as SoundCloud gives it. One of the signed-in account's own private playlists,
+    /// which nobody else can read, is asked for with its session, and that session comes back with it.
+    fn playlist(
+        &mut self,
+        col_ref: CollectionRef,
+        deadline: Instant,
+    ) -> Result<(Value, Option<Arc<Session>>), Failure> {
+        let private = match &col_ref {
+            CollectionRef::Id(id) => self.account.private_set(Some(*id), None),
+            CollectionRef::Permalink(link) => self.account.private_set(None, Some(link)),
+        };
+        let session = private.as_ref().map(|(session, _)| Arc::clone(session));
         let body = match col_ref {
+            _ if private.is_some() => {
+                let (session, id) = private.expect("checked");
+                self.signed_get(&format!("{API_BASE}/playlists/{id}"), &session, deadline)?
+            }
             CollectionRef::Id(id) => self.api_get(
                 |client_id| format!("{API_BASE}/playlists/{id}?client_id={client_id}"),
                 deadline,
@@ -708,7 +807,17 @@ impl<H: Http> SoundCloud<H> {
         if value.get("kind").and_then(Value::as_str) != Some("playlist") {
             return Err(Failure::code(ErrorCode::Unsupported));
         }
-        Ok(value)
+        Ok((value, session))
+    }
+
+    /// Fails when `session` read a private playlist and its account signed out while the songs were still being read.
+    fn still_signed_in(&self, session: Option<&Arc<Session>>) -> Result<(), Failure> {
+        match session {
+            Some(session) if !self.account.is_current(session) => {
+                Err(Failure::code(ErrorCode::SignedOut))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The tracks of some entries of a playlist, in their order: the ones SoundCloud sent whole, and the others (it sends
@@ -723,6 +832,10 @@ impl<H: Http> SoundCloud<H> {
         let mut slots = Vec::new();
         let mut missing_ids = Vec::new();
         for item in items {
+            // Only the owner's own playlist can name one, and the official player cannot play it.
+            if is_private(item) {
+                continue;
+            }
             if let Some(track) = map_track(item) {
                 slots.push(Slot::Ready(track));
             } else if let Some(id) = item.get("id").and_then(Value::as_u64) {
@@ -799,6 +912,28 @@ impl<H: Http> SoundCloud<H> {
         }
     }
 
+    pub(crate) fn fetch_signed_in(
+        &self,
+        url: &str,
+        deadline: Instant,
+        max_bytes: usize,
+        token: &AccountToken,
+    ) -> Result<HttpResponse, Failure> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Failure::code(ErrorCode::Offline));
+        }
+        let timeout = deadline.saturating_duration_since(now).min(REQUEST_TIMEOUT);
+        self.http
+            .get_signed_in(url, timeout, max_bytes, token)
+            .map_err(|error| {
+                Failure::code(match error {
+                    HttpError::Network => ErrorCode::Offline,
+                    HttpError::Protocol => ErrorCode::Failed,
+                })
+            })
+    }
+
     /// Reads the public web client id from soundcloud.com's page and its JS assets.
     fn discover(&self, deadline: Instant) -> Result<String, Failure> {
         let home = self.fetch(
@@ -857,10 +992,7 @@ impl<H: Http> SoundCloud<H> {
                 // The cached id stopped working: forget it, read a fresh one and try the same request once more.
                 401 | 403 if !refreshed => {
                     refreshed = true;
-                    let mut cached = self.client_id.lock().expect("client id cache");
-                    if cached.as_ref() == Some(&client_id) {
-                        *cached = None;
-                    }
+                    self.forget_client_id(&client_id);
                 }
                 401 | 403 => return Err(Failure::code(ErrorCode::Failed)),
                 status => return Err(status_failure(status, response.retry_after.as_deref())),
@@ -1038,7 +1170,7 @@ fn parse_catalog(endpoint: &str, body: &[u8]) -> Option<CatalogReply> {
     })
 }
 
-fn status_failure(status: u16, retry_after: Option<&str>) -> Failure {
+pub(crate) fn status_failure(status: u16, retry_after: Option<&str>) -> Failure {
     match status {
         429 => Failure {
             code: ErrorCode::RateLimited,
@@ -1288,12 +1420,24 @@ fn collection_artwork(value: &Value) -> Option<String> {
         })
 }
 
+/// The link of a playlist object. SoundCloud can end a private one's link in its secret (`/s-...`), which opens it for anyone.
+/// The secret is dropped here, so it never reaches Banana: the owner's session opens the playlist by its id instead.
+fn set_permalink(value: &Value) -> Option<String> {
+    let link = value.get("permalink_url")?.as_str()?;
+    canonical_set_permalink(link).or_else(|| {
+        let link = link.split(['?', '#']).next()?.trim_end_matches('/');
+        let (open, secret) = link.rsplit_once('/')?;
+        (is_private(value) && secret.starts_with("s-") && is_slug(secret))
+            .then(|| canonical_set_permalink(open))?
+    })
+}
+
 /// Maps one api-v2 playlist object to a `CollectionSummary`.
 pub fn map_collection_summary(value: &Value) -> Option<CollectionSummary> {
     let id = value.get("id").and_then(Value::as_u64)?;
     let title = clean_text(value.get("title")?.as_str()?)?;
     let artist = clean_text(value.get("user")?.get("username")?.as_str()?)?;
-    let permalink = canonical_set_permalink(value.get("permalink_url")?.as_str()?)?;
+    let permalink = set_permalink(value)?;
     let kind = map_collection_kind(value);
     let artwork_url = collection_artwork(value);
     let release_year = extract_release_year(value, kind);
@@ -1323,7 +1467,7 @@ pub fn map_collection(value: &Value) -> Option<Collection> {
         .get("permalink_url")
         .and_then(Value::as_str)
         .and_then(canonical_user_permalink);
-    let permalink = canonical_set_permalink(value.get("permalink_url")?.as_str()?)?;
+    let permalink = set_permalink(value)?;
     let kind = map_collection_kind(value);
     let artwork_url = collection_artwork(value);
     let description = value
@@ -1605,7 +1749,7 @@ pub fn extract_client_id(source: &str) -> Option<String> {
     None
 }
 
-fn append_client_id(base: &str, client_id: &str) -> String {
+pub(crate) fn append_client_id(base: &str, client_id: &str) -> String {
     if base.contains('?') {
         format!("{base}&client_id={client_id}")
     } else {
@@ -1615,7 +1759,7 @@ fn append_client_id(base: &str, client_id: &str) -> String {
 
 /// Keeps a `next_href` only when it points to `https://api-v2.soundcloud.com` with the exact expected path, stripping
 /// any `client_id` parameter so the caller always attaches its own current `client_id`.
-fn sanitize_next_href(next_href: &str, expected_path: &str) -> Option<String> {
+pub(crate) fn sanitize_next_href(next_href: &str, expected_path: &str) -> Option<String> {
     let raw = next_href.trim();
     if raw.is_empty() || raw.len() > 2048 {
         return None;
@@ -1647,7 +1791,7 @@ fn sanitize_next_href(next_href: &str, expected_path: &str) -> Option<String> {
 /// What a query asks for, whatever the order of its parameters and however its values are written. Pages already asked for
 /// are remembered by this, so a pointer back to one is caught when SoundCloud lists the same parameters in another order.
 /// The query that is sent is never rewritten: this is only compared.
-fn query_identity(query: &str) -> String {
+pub(crate) fn query_identity(query: &str) -> String {
     let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
@@ -1822,6 +1966,41 @@ mod tests {
                 Reply::Network => Err(HttpError::Network),
             }
         }
+
+        fn get_signed_in(
+            &self,
+            _url: &str,
+            _timeout: Duration,
+            _max_bytes: usize,
+            _token: &AccountToken,
+        ) -> Result<HttpResponse, HttpError> {
+            panic!("no session is ever sent for a search, a link or a public page")
+        }
+    }
+
+    #[test]
+    fn the_session_goes_to_soundclouds_api_and_nowhere_else() {
+        assert!(takes_session(
+            "https://api-v2.soundcloud.com/users/1/track_likes?limit=30"
+        ));
+        for url in [
+            "http://api-v2.soundcloud.com/me",
+            "https://api-v2.soundcloud.com:8443/me",
+            "https://soundcloud.com/me",
+            "https://api-v2.soundcloud.com.evil.test/me",
+            "https://api-v2.soundcloud.com@evil.test/me",
+            "https://user:pass@api-v2.soundcloud.com/me",
+            "not an address",
+        ] {
+            assert!(!takes_session(url), "{url}");
+            let sent = RealHttp::default().get_signed_in(
+                url,
+                Duration::from_millis(1),
+                10,
+                &AccountToken::new("made-up"),
+            );
+            assert_eq!(sent, Err(HttpError::Protocol), "{url}");
+        }
     }
 
     const HOME: &str = r#"<html><head><script crossorigin src="https://a-v2.sndcdn.com/assets/0-abc.js"></script><script crossorigin src="https://a-v2.sndcdn.com/assets/app-def.js"></script></head></html>"#;
@@ -1854,6 +2033,7 @@ mod tests {
             client_id: Arc::clone(&browse.client_id),
             budget: OPERATION_BUDGET,
             tracks: Arc::default(),
+            account: Account::default(),
         };
         assert!(!refresh.search("night drive").unwrap().is_empty());
         assert_eq!(search.cached_client_id().as_deref(), Some(NEW_ID));
@@ -2008,6 +2188,16 @@ mod tests {
                 body,
             })
         }
+
+        fn get_signed_in(
+            &self,
+            _: &str,
+            _: Duration,
+            _: usize,
+            _: &AccountToken,
+        ) -> Result<HttpResponse, HttpError> {
+            unreachable!("a search never uses the account")
+        }
     }
 
     fn catalog_reply(failures: usize) -> Result<Value, Failure> {
@@ -2092,6 +2282,16 @@ mod tests {
                 retry_after: None,
                 body: br#"{"collection":[]}"#.to_vec(),
             })
+        }
+
+        fn get_signed_in(
+            &self,
+            _: &str,
+            _: Duration,
+            _: usize,
+            _: &AccountToken,
+        ) -> Result<HttpResponse, HttpError> {
+            unreachable!("a search never uses the account")
         }
     }
 
@@ -3671,6 +3871,8 @@ mod tests {
 pub struct AccountCheck {
     pub signed_in: bool,
     pub display: Option<String>,
+    /// SoundCloud's id for the account, which names its lists.
+    pub user_id: Option<u64>,
 }
 
 /// Reads the answer of `GET https://api-v2.soundcloud.com/me` (the endpoint SoundCloud's own web player uses with
@@ -3684,6 +3886,7 @@ pub fn parse_account_check(status: u16, body: &[u8]) -> Result<AccountCheck, Fai
             return Ok(AccountCheck {
                 signed_in: false,
                 display: None,
+                user_id: None,
             });
         }
         429 => {
@@ -3713,6 +3916,7 @@ pub fn parse_account_check(status: u16, body: &[u8]) -> Result<AccountCheck, Fai
     Ok(AccountCheck {
         signed_in: true,
         display: Some(display),
+        user_id: value.get("id").and_then(serde_json::Value::as_u64),
     })
 }
 
@@ -3735,6 +3939,7 @@ pub fn verify_web_session(
         return Ok(AccountCheck {
             signed_in: false,
             display: None,
+            user_id: None,
         });
     }
     let agent = ureq::Agent::config_builder()
@@ -3784,8 +3989,10 @@ mod account_check_tests {
                 .unwrap();
         assert!(check.signed_in);
         assert_eq!(check.display.as_deref(), Some("Nate"));
+        assert_eq!(check.user_id, Some(1));
         let fallback = parse_account_check(200, br#"{"permalink":"nate"}"#).unwrap();
         assert!(fallback.signed_in);
+        assert_eq!(fallback.user_id, None);
         assert_eq!(fallback.display.as_deref(), Some("nate"));
         let long = parse_account_check(
             200,

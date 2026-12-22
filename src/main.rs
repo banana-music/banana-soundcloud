@@ -1,9 +1,10 @@
 //! banana-soundcloud: stdio add-on for Banana. Speaks the length-prefixed JSON protocol on stdin and stdout.
 //! Only protocol frames go to stdout. Logs, if any, go to stderr, which the host discards.
 
+use banana_soundcloud::library::{Account, Session};
 use banana_soundcloud::protocol::{
-    AccountAction, AccountToken, AddonMessage, CAPABILITIES, ErrorCode, FEATURES_ENV, FrameError,
-    FrameReader, HostMessage, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, reads_track_dates,
+    AccountAction, AddonMessage, CAPABILITIES, ErrorCode, FEATURES_ENV, FrameError, FrameReader,
+    HostMessage, LibraryList, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, reads_track_dates,
     write_frame,
 };
 use banana_soundcloud::soundcloud::{
@@ -48,13 +49,13 @@ fn run() -> Result<(), String> {
         }
         _ => return Err("expected hello before any request".into()),
     };
-    // The account capability is offered only when this host said it supports the sign-in window, so older hosts
+    // The account and its library are offered only when this host said it supports the sign-in window, so older hosts
     // without the hello flag keep today's search-only behavior and never see an account answer.
     let hello = AddonMessage::Hello {
         protocol: PROTOCOL,
         capabilities: CAPABILITIES
             .iter()
-            .filter(|c| **c != "account" || host_offers_window)
+            .filter(|c| !matches!(**c, "account" | "library") || host_offers_window)
             .map(|c| c.to_string())
             .collect(),
         name: Some(NAME.into()),
@@ -62,13 +63,46 @@ fn run() -> Result<(), String> {
     send(&writer, &hello)?;
 
     let cloud = SoundCloud::new(RealHttp::default());
+    let account = cloud.account();
     let mut searches = start_search_workers(&cloud, &writer)?;
+    // The account's lists have a worker of their own, so a long library never holds up a page the user opens or a sign-out.
+    let mut library_cloud = cloud.share();
+    let library_writer = Arc::clone(&writer);
+    let (lists, wanted) = mpsc::sync_channel::<(u32, LibraryList, Option<String>)>(8);
+    thread::Builder::new()
+        .name("soundcloud-library".into())
+        .spawn(move || {
+            for (id, list, cursor) in wanted {
+                let answer = match library_cloud.library(list, cursor.as_deref()) {
+                    Ok(page) => AddonMessage::Library {
+                        id,
+                        tracks: page.tracks,
+                        collections: page.collections,
+                        artists: page.artists,
+                        next: page.next,
+                        incomplete: page.incomplete,
+                    },
+                    Err(failure) => failure.into_message(id),
+                };
+                if send(&library_writer, &answer).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("start library worker: {error}"))?;
     let general_writer = Arc::clone(&writer);
+    let general_account = account.clone();
     let (requests, general) = mpsc::sync_channel::<HostMessage>(8);
     thread::Builder::new()
         .name("soundcloud-browse".into())
         .spawn(move || {
-            if let Err(error) = serve_general(general, cloud, host_offers_window, &general_writer) {
+            if let Err(error) = serve_general(
+                general,
+                cloud,
+                &general_account,
+                host_offers_window,
+                &general_writer,
+            ) {
                 eprintln!("banana-soundcloud: {error}");
             }
         })
@@ -80,13 +114,47 @@ fn run() -> Result<(), String> {
             HostMessage::Hello { .. } => return Err("duplicate hello".into()),
             HostMessage::Search { id, query } => searches.tracks(id, query, &writer)?,
             HostMessage::CatalogSearch { id, query } => searches.catalog(id, query, &writer)?,
-            other => requests.try_send(other).map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => "browse worker queue is full",
-                mpsc::TrySendError::Disconnected(_) => "browse worker stopped",
-            })?,
+            HostMessage::Library { id, list, cursor } => {
+                if let Err(error) = lists.try_send((id, list, cursor)) {
+                    match error {
+                        mpsc::TrySendError::Full(_) => {
+                            let answer = Failure::code(ErrorCode::Failed).into_message(id);
+                            send(&writer, &answer)?;
+                        }
+                        mpsc::TrySendError::Disconnected(_) => {
+                            return Err("library worker stopped".into());
+                        }
+                    }
+                }
+            }
+            HostMessage::Account {
+                id,
+                action: AccountAction::SignOut,
+            } => {
+                // The session goes at once, also while the browse worker is still busy with a page.
+                account.sign_out();
+                send_general(
+                    &requests,
+                    HostMessage::Account {
+                        id,
+                        action: AccountAction::SignOut,
+                    },
+                )?;
+            }
+            other => send_general(&requests, other)?,
         }
     }
     Ok(())
+}
+
+fn send_general(
+    requests: &mpsc::SyncSender<HostMessage>,
+    message: HostMessage,
+) -> Result<(), String> {
+    requests.try_send(message).map_err(|error| match error {
+        mpsc::TrySendError::Full(_) => "browse worker queue is full".into(),
+        mpsc::TrySendError::Disconnected(_) => "browse worker stopped".into(),
+    })
 }
 
 const CATALOG_TRACK_WAIT: Duration = Duration::from_millis(1500);
@@ -283,11 +351,11 @@ fn dispatch_search(
 fn serve_general(
     requests: mpsc::Receiver<HostMessage>,
     mut cloud: SoundCloud<RealHttp>,
+    account: &Account,
     host_offers_window: bool,
     writer: &Mutex<BufWriter<io::Stdout>>,
 ) -> Result<(), String> {
-    // The verified session lasts only for this run. The token zeroizes on drop and is never written anywhere.
-    let mut session: Option<(AccountToken, Option<String>)> = None;
+    // The verified session lasts only for this run, in `account`. The token zeroizes on drop and is never written anywhere.
     let signed_out = |host_offers_window: bool| AddonMessage::Account {
         id: 0,
         signed_in: false,
@@ -297,11 +365,11 @@ fn serve_general(
     for message in requests {
         let answer = match message {
             HostMessage::Account { id, action } => match action {
-                AccountAction::Status | AccountAction::SignIn => match &session {
-                    Some((_, display)) => AddonMessage::Account {
+                AccountAction::Status | AccountAction::SignIn => match account.signed_in() {
+                    Some(display) => AddonMessage::Account {
                         id,
                         signed_in: true,
-                        display: display.clone(),
+                        display,
                         sign_in_window: false,
                     },
                     None => {
@@ -313,7 +381,7 @@ fn serve_general(
                     }
                 },
                 AccountAction::SignOut => {
-                    session = None;
+                    account.sign_out();
                     let mut answer = signed_out(false);
                     if let AddonMessage::Account { id: slot, .. } = &mut answer {
                         *slot = id;
@@ -327,7 +395,7 @@ fn serve_general(
                 match verify_web_session(&token, std::time::Duration::from_secs(10)) {
                     Ok(check) if check.signed_in => {
                         let display = check.display.clone();
-                        session = Some((token, display.clone()));
+                        account.sign_in(Session::new(token, check.user_id, display.clone()));
                         AddonMessage::Account {
                             id,
                             signed_in: true,
@@ -336,7 +404,7 @@ fn serve_general(
                         }
                     }
                     Ok(_) => {
-                        session = None;
+                        account.sign_out();
                         let mut answer = signed_out(host_offers_window);
                         if let AddonMessage::Account { id: slot, .. } = &mut answer {
                             *slot = id;
@@ -349,7 +417,8 @@ fn serve_general(
             HostMessage::Hello { .. }
             | HostMessage::Shutdown
             | HostMessage::Search { .. }
-            | HostMessage::CatalogSearch { .. } => {
+            | HostMessage::CatalogSearch { .. }
+            | HostMessage::Library { .. } => {
                 unreachable!("the frame reader handles these messages")
             }
             HostMessage::Resolve { id, url } => match cloud.resolve(&url) {
@@ -415,7 +484,7 @@ fn send(writer: &Mutex<impl Write>, message: &AddonMessage) -> Result<(), String
 #[cfg(test)]
 mod search_tests {
     use super::*;
-    use banana_soundcloud::protocol::decode_addon;
+    use banana_soundcloud::protocol::{AccountToken, decode_addon};
     use banana_soundcloud::soundcloud::{HOME_URL, HttpError, HttpResponse};
 
     #[derive(Clone)]
@@ -456,6 +525,16 @@ mod search_tests {
                 retry_after: None,
                 body: body.as_bytes().to_vec(),
             })
+        }
+
+        fn get_signed_in(
+            &self,
+            _: &str,
+            _: Duration,
+            _: usize,
+            _: &AccountToken,
+        ) -> Result<HttpResponse, HttpError> {
+            unreachable!("a search never uses the account")
         }
     }
 
