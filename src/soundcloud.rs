@@ -38,6 +38,8 @@ const TRACKS_PAGE: usize = 30;
 /// How many tracks one request to SoundCloud asks for. A page is complete once it holds [`TRACKS_PAGE`], so it never holds more
 /// than one request's worth over that, which stays within [`MAX_TRACKS`] and so never needs a track left out.
 const TRACKS_PER_REQUEST: usize = 20;
+/// The songs of an album or playlist in one page: what one message may hold, and what one request for their details reads.
+const RELEASE_PAGE: usize = MAX_TRACKS;
 /// The most requests to SoundCloud one page of an artist's tracks may make. SoundCloud's own pages are often short and
 /// sometimes empty (a profile of 76 tracks needed 12 requests), because it drops private and removed tracks after it has paged.
 const MAX_TRACKS_REQUESTS: usize = 10;
@@ -385,6 +387,10 @@ impl<H: Http> SoundCloud<H> {
         if raw.is_empty() || raw.len() > MAX_URL_BYTES {
             return Err(Failure::code(ErrorCode::Unsupported));
         }
+        // An album or playlist link lists that release's songs, in its own order, a page at a time.
+        if let Some(col_ref) = parse_collection_ref(raw) {
+            return self.collection_tracks(col_ref, cursor, deadline);
+        }
         let user_ref = parse_user_ref(raw).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
         // The owner in a permalink target is kept in the cursor, so a cursor made for one artist is never used for another.
         let owner = match &user_ref {
@@ -624,6 +630,52 @@ impl<H: Http> SoundCloud<H> {
         let col_ref =
             parse_collection_ref(raw).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
         let deadline = Instant::now() + self.budget;
+        let value = self.playlist(col_ref, deadline)?;
+        let collection = map_collection(&value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+        let raw_tracks = playlist_entries(&value);
+        let (tracks, _) =
+            self.entries_to_tracks(&raw_tracks[..raw_tracks.len().min(MAX_TRACKS)], deadline);
+        Ok((collection, tracks))
+    }
+
+    /// One page of the songs of an album or playlist, in the release's own order. The first page (no `cursor`) is the
+    /// first songs of the release; the cursor of a page says where the page after it starts, as a place in the list. The
+    /// release is read again for every page, from the link the page was asked for, so a cursor never decides which
+    /// release is listed. A release that changed between pages is read as it is now.
+    fn collection_tracks(
+        &mut self,
+        col_ref: CollectionRef,
+        cursor: Option<&str>,
+        deadline: Instant,
+    ) -> Result<ArtistTracksPage, Failure> {
+        let offset = match cursor {
+            Some(cursor) => {
+                parse_release_cursor(cursor).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?
+            }
+            None => 0,
+        };
+        let value = self.playlist(col_ref, deadline)?;
+        let entries = playlist_entries(&value);
+        // A place past the end is where the list ended, also when the release has become shorter since.
+        if offset >= entries.len() {
+            return Ok(ArtistTracksPage::end(Vec::new()));
+        }
+        let end = entries.len().min(offset + RELEASE_PAGE);
+        let (tracks, hydrate_failed) = self.entries_to_tracks(&entries[offset..end], deadline);
+        // A page whose songs could not be read fails as a whole, so Banana asks for it again and the list has no gap.
+        if hydrate_failed {
+            return Err(Failure::code(ErrorCode::Failed));
+        }
+        let next = (end < entries.len()).then(|| release_cursor(end));
+        Ok(ArtistTracksPage {
+            tracks,
+            next,
+            incomplete: false,
+        })
+    }
+
+    /// The album or playlist a reference names, as SoundCloud gives it.
+    fn playlist(&mut self, col_ref: CollectionRef, deadline: Instant) -> Result<Value, Failure> {
         let body = match col_ref {
             CollectionRef::Id(id) => self.api_get(
                 |client_id| format!("{API_BASE}/playlists/{id}?client_id={client_id}"),
@@ -646,14 +698,13 @@ impl<H: Http> SoundCloud<H> {
         if value.get("kind").and_then(Value::as_str) != Some("playlist") {
             return Err(Failure::code(ErrorCode::Unsupported));
         }
-        let collection = map_collection(&value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+        Ok(value)
+    }
 
-        let raw_tracks = value
-            .get("tracks")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-
+    /// The tracks of some entries of a playlist, in their order: the ones SoundCloud sent whole, and the others (it sends
+    /// only an id for most of a long playlist) read in one request. An entry that cannot be read is left out. The flag
+    /// is true when that request was needed and failed, which is not the same as an entry that is gone.
+    fn entries_to_tracks(&mut self, items: &[Value], deadline: Instant) -> (Vec<Track>, bool) {
         enum Slot {
             Ready(Track),
             Stub(u64),
@@ -661,7 +712,7 @@ impl<H: Http> SoundCloud<H> {
 
         let mut slots = Vec::new();
         let mut missing_ids = Vec::new();
-        for item in raw_tracks.iter().take(MAX_TRACKS) {
+        for item in items {
             if let Some(track) = map_track(item) {
                 slots.push(Slot::Ready(track));
             } else if let Some(id) = item.get("id").and_then(Value::as_u64) {
@@ -673,26 +724,35 @@ impl<H: Http> SoundCloud<H> {
         }
 
         let mut hydrated: HashMap<u64, Track> = HashMap::new();
-        if !missing_ids.is_empty() && Instant::now() < deadline {
+        let mut failed = false;
+        if !missing_ids.is_empty() {
             let csv = missing_ids
                 .iter()
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            if let Ok(tracks_body) = self.api_get(
-                |client_id| format!("{API_BASE}/tracks?ids={csv}&client_id={client_id}"),
-                deadline,
-                MAX_API_BYTES,
-            ) && let Ok(array) = serde_json::from_slice::<Value>(&tracks_body)
-                && let Some(items) = array.as_array()
-            {
-                for item in items {
-                    if let (Some(id), Some(track)) =
-                        (item.get("id").and_then(Value::as_u64), map_track(item))
-                    {
-                        hydrated.insert(id, track);
+            let read = if Instant::now() < deadline {
+                self.api_get(
+                    |client_id| format!("{API_BASE}/tracks?ids={csv}&client_id={client_id}"),
+                    deadline,
+                    MAX_API_BYTES,
+                )
+                .ok()
+                .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+            } else {
+                None
+            };
+            match read.as_ref().and_then(Value::as_array) {
+                Some(array) => {
+                    for item in array {
+                        if let (Some(id), Some(track)) =
+                            (item.get("id").and_then(Value::as_u64), map_track(item))
+                        {
+                            hydrated.insert(id, track);
+                        }
                     }
                 }
+                None => failed = true,
             }
         }
 
@@ -707,9 +767,7 @@ impl<H: Http> SoundCloud<H> {
                 }
             }
         }
-        tracks.truncate(MAX_TRACKS);
-
-        Ok((collection, tracks))
+        (tracks, failed)
     }
 
     fn fetch(
@@ -1468,6 +1526,29 @@ fn parse_tracks_cursor(cursor: &str) -> Option<(u64, String, String)> {
     let clean = sanitize_next_href(&format!("{API_BASE}{path}?{query}"), &path)?;
     let query = Url::parse(&clean).ok()?.query()?.to_owned();
     Some((user_id, owner.to_owned(), query))
+}
+
+/// The songs of a playlist as SoundCloud lists them: whole tracks for the first few and an id alone for the rest.
+fn playlist_entries(playlist: &Value) -> &[Value] {
+    playlist
+        .get("tracks")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The cursor for the page of a release that starts at place `offset` of its list.
+fn release_cursor(offset: usize) -> String {
+    format!("set~{offset}")
+}
+
+/// The place a release cursor stands for, or `None` for anything this add-on did not make. It names no release: the release
+/// is always the one the page was asked for.
+fn parse_release_cursor(cursor: &str) -> Option<usize> {
+    let digits = cursor.strip_prefix("set~")?;
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 fn encode_component(value: &str) -> String {
@@ -2976,6 +3057,194 @@ mod tests {
                 .any(|u| u.contains("/tracks?ids=102,103&client_id=")),
             "expected stub hydration request, saw: {seen:?}"
         );
+    }
+
+    const LONG_MIX: &str = "https://soundcloud.com/uploader/sets/long-mix";
+
+    /// A playlist of `total` songs the way SoundCloud sends a long one: the first three whole, the rest an id alone.
+    fn long_playlist(total: u64) -> &'static str {
+        let entries: Vec<String> = (1..=total)
+            .map(|n| {
+                if n <= 3 {
+                    format!(
+                        r#"{{"id":{n},"title":"Song {n}","duration":100000,"user":{{"username":"Uploader"}},"permalink_url":"https://soundcloud.com/uploader/song-{n}"}}"#
+                    )
+                } else {
+                    format!(r#"{{"id":{n}}}"#)
+                }
+            })
+            .collect();
+        Box::leak(
+            format!(
+                r#"{{"kind":"playlist","id":800,"title":"Long Mix","permalink_url":"{LONG_MIX}","user":{{"username":"Uploader","permalink_url":"https://soundcloud.com/uploader"}},"tracks":[{}]}}"#,
+                entries.join(",")
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    /// What `/tracks?ids=` answers for songs `from` to `to`, in the order SoundCloud tends to use: not the one asked for.
+    fn songs(from: u64, to: u64) -> &'static str {
+        let items: Vec<String> = (from..=to)
+            .rev()
+            .map(|n| {
+                format!(
+                    r#"{{"id":{n},"title":"Song {n}","duration":100000,"user":{{"username":"Uploader"}},"permalink_url":"https://soundcloud.com/uploader/song-{n}"}}"#
+                )
+            })
+            .collect();
+        Box::leak(format!("[{}]", items.join(",")).into_boxed_str())
+    }
+
+    fn ids(from: u64, to: u64) -> String {
+        (from..=to)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn a_release_is_listed_a_page_at_a_time_in_its_own_order() {
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, long_playlist(74)),
+            Reply::Ok(200, None, songs(4, 50)),
+            Reply::Ok(200, None, long_playlist(74)),
+            Reply::Ok(200, None, songs(51, 74)),
+        ]));
+        let one = cloud.artist_tracks(LONG_MIX, None).unwrap();
+        let titles: Vec<String> = one.tracks.iter().map(|t| t.title.clone()).collect();
+        assert_eq!(
+            titles,
+            (1..=50).map(|n| format!("Song {n}")).collect::<Vec<_>>(),
+            "the release's own order, not the one SoundCloud answered in"
+        );
+        assert_eq!(one.next.as_deref(), Some("set~50"));
+        assert!(!one.incomplete);
+
+        let two = cloud.artist_tracks(LONG_MIX, one.next.as_deref()).unwrap();
+        let titles: Vec<String> = two.tracks.iter().map(|t| t.title.clone()).collect();
+        assert_eq!(
+            titles,
+            (51..=74).map(|n| format!("Song {n}")).collect::<Vec<_>>()
+        );
+        assert_eq!(two.next, None, "the last page names no next one");
+        assert!(!two.incomplete);
+
+        let seen = cloud.http.seen();
+        assert!(
+            seen[3].contains(&format!("/tracks?ids={}&client_id=", ids(4, 50))),
+            "{seen:?}"
+        );
+        assert!(
+            seen[5].contains(&format!("/tracks?ids={}&client_id=", ids(51, 74))),
+            "only the songs of the page are read: {seen:?}"
+        );
+        assert!(
+            seen[2].contains("/resolve?url="),
+            "the release is read from its link each time"
+        );
+        assert!(seen[4].contains("/resolve?url="));
+    }
+
+    #[test]
+    fn a_short_release_is_one_page_and_a_release_given_by_id_is_read_by_id() {
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, long_playlist(3)),
+        ]));
+        let page = cloud
+            .artist_tracks("soundcloud:playlists:800", None)
+            .unwrap();
+        assert_eq!(page.tracks.len(), 3);
+        assert_eq!(page.next, None);
+        assert!(!page.incomplete);
+        let seen = cloud.http.seen();
+        assert!(seen[2].contains("/playlists/800?client_id="), "{seen:?}");
+        assert_eq!(
+            seen.len(),
+            3,
+            "whole songs need no request for their details"
+        );
+    }
+
+    #[test]
+    fn a_release_cursor_is_only_a_place_in_the_release_the_page_asked_for() {
+        // Not a cursor this add-on made, and an artist's cursor, are refused before anything is asked.
+        for bad in [
+            "set~",
+            "set~x",
+            "set~-1",
+            "set~1234567",
+            "50",
+            "99~~offset=5",
+            "set~5~6",
+        ] {
+            let mut cloud = SoundCloud::new(FakeHttp::new(Vec::new()));
+            let failure = cloud.artist_tracks(LONG_MIX, Some(bad)).unwrap_err();
+            assert_eq!(failure.code, ErrorCode::Unsupported, "{bad}");
+            assert!(cloud.http.seen().is_empty(), "{bad} reached the network");
+        }
+        // A release's cursor is no use for an artist.
+        let mut cloud = SoundCloud::new(FakeHttp::new(Vec::new()));
+        let failure = cloud
+            .artist_tracks("https://soundcloud.com/uploader", Some("set~50"))
+            .unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Unsupported);
+        assert!(cloud.http.seen().is_empty());
+
+        // The release listed is the one the page was asked for, whatever the cursor was made for.
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, long_playlist(60)),
+            Reply::Ok(200, None, songs(51, 60)),
+        ]));
+        let page = cloud
+            .artist_tracks("https://soundcloud.com/other/sets/another", Some("set~50"))
+            .unwrap();
+        assert_eq!(page.tracks.len(), 10);
+        let seen = cloud.http.seen();
+        assert!(seen[2].contains("another"), "{seen:?}");
+    }
+
+    #[test]
+    fn a_place_past_the_end_of_a_release_is_its_end() {
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, long_playlist(10)),
+        ]));
+        let page = cloud.artist_tracks(LONG_MIX, Some("set~50")).unwrap();
+        assert!(page.tracks.is_empty());
+        assert_eq!(page.next, None);
+        assert!(!page.incomplete);
+    }
+
+    #[test]
+    fn a_page_of_a_release_whose_songs_cannot_be_read_fails_and_a_removed_song_is_left_out() {
+        // The request for the details failed: the page fails, so the list has no gap and the page can be asked for again.
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, long_playlist(20)),
+            Reply::Network,
+        ]));
+        assert!(cloud.artist_tracks(LONG_MIX, None).is_err());
+
+        // A song SoundCloud no longer lists is not a failure: it is just not there.
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, long_playlist(6)),
+            Reply::Ok(200, None, songs(4, 5)),
+        ]));
+        let page = cloud.artist_tracks(LONG_MIX, None).unwrap();
+        let titles: Vec<&str> = page.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Song 1", "Song 2", "Song 3", "Song 4", "Song 5"]);
+        assert!(!page.incomplete);
     }
 }
 
