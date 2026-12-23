@@ -25,7 +25,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that sea
 2. Find SoundCloud (unofficial) and press Install.
 3. Turn it on. Newly installed add-ons start off.
 
-Version 0.4.0 needs a Banana that can ask for similar songs. An older Banana keeps the version you already have, and it can't install 0.4.0 from scratch.
+Version 0.4.0 and later need a Banana that can ask for similar songs. An older Banana keeps the version you already have, and it can't install these versions from scratch.
 
 To remove it, press Uninstall and then Confirm uninstall on the same card. That deletes the add-on and its saved data. Banana keeps working without it.
 

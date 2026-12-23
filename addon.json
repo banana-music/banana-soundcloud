@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "soundcloud-web",
   "name": "SoundCloud (unofficial)",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "kind": "provider",
   "description": "Search and browse SoundCloud, or sign in to view your library.",
   "disclaimer": "Unofficial. Use at your own risk.",
