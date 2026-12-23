@@ -383,7 +383,8 @@ impl<H: Http> SoundCloud<H> {
         if value.get("kind").and_then(Value::as_str) != Some("track") {
             return Err(Failure::code(ErrorCode::Unsupported));
         }
-        let track = map_track(&value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+        // A pasted link names one song, so it is answered even when it is only a preview: nothing is listed here.
+        let track = map_any_track(&value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
         Ok(vec![track])
     }
 
@@ -477,7 +478,7 @@ impl<H: Http> SoundCloud<H> {
                     &playlists_path,
                     MAX_COLLECTIONS,
                     deadline,
-                    map_collection_summary,
+                    map_found_collection,
                     |item| item.id.clone(),
                     &mut HashSet::new(),
                 )
@@ -870,7 +871,7 @@ impl<H: Http> SoundCloud<H> {
     /// The tracks of some entries of a playlist, in their order: the ones SoundCloud sent whole, and the others (it sends
     /// only an id for most of a long playlist) read in one request. An entry that cannot be read is left out. The flag
     /// is true when that request was needed and failed, which is not the same as an entry that is gone.
-    fn entries_to_tracks(&mut self, items: &[Value], deadline: Instant) -> (Vec<Track>, bool) {
+    fn entries_to_tracks(&mut self, items: &[&Value], deadline: Instant) -> (Vec<Track>, bool) {
         enum Slot {
             Ready(Track),
             Stub(u64),
@@ -1192,7 +1193,7 @@ fn parse_catalog(endpoint: &str, body: &[u8]) -> Option<CatalogReply> {
         "albums" => CatalogReply::Albums(
             items
                 .filter_map(|value| {
-                    let mut album = map_collection_summary(value)?;
+                    let mut album = map_found_collection(value)?;
                     if album.kind == CollectionKind::Playlist {
                         album.kind = CollectionKind::Album;
                         album.release_year = extract_release_year(value, album.kind);
@@ -1205,7 +1206,7 @@ fn parse_catalog(endpoint: &str, body: &[u8]) -> Option<CatalogReply> {
         "playlists_without_albums" => CatalogReply::Playlists(
             items
                 .filter_map(|value| {
-                    let mut playlist = map_collection_summary(value)?;
+                    let mut playlist = map_found_collection(value)?;
                     playlist.kind = CollectionKind::Playlist;
                     playlist.release_year = None;
                     Some(playlist)
@@ -1270,13 +1271,27 @@ fn parse_related(body: &[u8], seed: u64) -> Result<Vec<Track>, Failure> {
 fn plays_in_full(track: &Value) -> bool {
     let text = |key: &str| track.get(key).and_then(Value::as_str);
     !is_private(track)
-        && !matches!(text("policy"), Some("SNIP" | "BLOCK"))
+        && !is_preview(track)
+        && text("policy") != Some("BLOCK")
         && track.get("streamable").and_then(Value::as_bool) != Some(false)
         && text("embeddable_by").is_none_or(|by| by == "all")
 }
 
-/// Maps one api-v2 track object to a `Track`, or `None` when a required field is missing or fails the host's rules.
+/// Whether SoundCloud only gives a 30-second preview of a track. One that says nothing about it is not taken for one.
+fn is_preview(track: &Value) -> bool {
+    track.get("policy").and_then(Value::as_str) == Some("SNIP")
+}
+
+/// Maps one api-v2 track object of a list. `None` for a preview, which no list holds, and as [`map_any_track`].
 pub fn map_track(value: &Value) -> Option<Track> {
+    if is_preview(value) {
+        return None;
+    }
+    map_any_track(value)
+}
+
+/// Maps one api-v2 track object to a `Track`, or `None` when a required field is missing or fails the host's rules.
+fn map_any_track(value: &Value) -> Option<Track> {
     let id = value.get("id").and_then(Value::as_u64)?;
     let title = clean_text(value.get("title")?.as_str()?)?;
     let artist = clean_text(value.get("user")?.get("username")?.as_str()?)?;
@@ -1505,6 +1520,30 @@ fn set_permalink(value: &Value) -> Option<String> {
     })
 }
 
+/// The songs of an album or playlist that are previews. SoundCloud marks them also on the entries it sends only an id for.
+fn previews_in(playlist: &Value) -> u64 {
+    all_entries(playlist)
+        .iter()
+        .filter(|entry| is_preview(entry))
+        .count() as u64
+}
+
+/// How many songs an album or playlist says it has, without its previews.
+fn listed_count(playlist: &Value) -> Option<u32> {
+    let count = playlist.get("track_count").and_then(Value::as_u64)?;
+    u32::try_from(count.saturating_sub(previews_in(playlist))).ok()
+}
+
+/// An album or playlist found by a search or on an artist's page: left out when every one of its songs is a preview.
+fn map_found_collection(value: &Value) -> Option<CollectionSummary> {
+    let previews = previews_in(value);
+    let count = value.get("track_count").and_then(Value::as_u64);
+    if previews > 0 && count.is_some_and(|count| previews >= count) {
+        return None;
+    }
+    map_collection_summary(value)
+}
+
 /// Maps one api-v2 playlist object to a `CollectionSummary`.
 pub fn map_collection_summary(value: &Value) -> Option<CollectionSummary> {
     let id = value.get("id").and_then(Value::as_u64)?;
@@ -1514,10 +1553,7 @@ pub fn map_collection_summary(value: &Value) -> Option<CollectionSummary> {
     let kind = map_collection_kind(value);
     let artwork_url = collection_artwork(value);
     let release_year = extract_release_year(value, kind);
-    let track_count = value
-        .get("track_count")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
+    let track_count = listed_count(value);
     Some(CollectionSummary {
         id: format!("soundcloud:playlists:{id}"),
         title,
@@ -1548,10 +1584,7 @@ pub fn map_collection(value: &Value) -> Option<Collection> {
         .and_then(Value::as_str)
         .and_then(clean_description);
     let release_year = extract_release_year(value, kind);
-    let track_count = value
-        .get("track_count")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
+    let track_count = listed_count(value);
     Some(Collection {
         id: format!("soundcloud:playlists:{id}"),
         title,
@@ -1950,11 +1983,20 @@ fn parse_tracks_cursor(cursor: &str) -> Option<(u64, String, String)> {
 }
 
 /// The songs of a playlist as SoundCloud lists them: whole tracks for the first few and an id alone for the rest.
-fn playlist_entries(playlist: &Value) -> &[Value] {
+fn all_entries(playlist: &Value) -> &[Value] {
     playlist
         .get("tracks")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+/// The entries of an album or playlist that are listed, in its order. Previews are dropped before the list is cut into
+/// pages, so a page is full and none is read for nothing.
+fn playlist_entries(playlist: &Value) -> Vec<&Value> {
+    all_entries(playlist)
+        .iter()
+        .filter(|entry| !is_preview(entry))
+        .collect()
 }
 
 /// The cursor for the page of a release that starts at place `offset` of its list.
@@ -3912,6 +3954,119 @@ mod tests {
             3,
             "whole songs need no request for their details"
         );
+    }
+
+    /// A playlist entry of a whole song, or of a preview when `policy` is `SNIP`.
+    fn entry(n: u64, policy: &str) -> String {
+        format!(
+            r#"{{"id":{n},"title":"Song {n}","policy":"{policy}","user":{{"username":"U"}},"permalink_url":"https://soundcloud.com/uploader/song-{n}"}}"#
+        )
+    }
+
+    fn set_of(count: u64, entries: &[String]) -> Value {
+        serde_json::from_str(&format!(
+            r#"{{"kind":"playlist","id":800,"title":"Mix","track_count":{count},"permalink_url":"{LONG_MIX}","user":{{"username":"Uploader"}},"tracks":[{}]}}"#,
+            entries.join(",")
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_list_holds_no_preview_and_a_track_that_says_nothing_stays() {
+        let body = format!(
+            r#"{{"collection":[{},{},{},{{"id":4,"title":"Unsaid","user":{{"username":"U"}},"permalink_url":"https://soundcloud.com/uploader/unsaid"}}]}}"#,
+            entry(1, "ALLOW"),
+            entry(2, "SNIP"),
+            entry(3, "BLOCK")
+        );
+        let titles: Vec<String> = parse_search(body.as_bytes())
+            .unwrap()
+            .into_iter()
+            .map(|track| track.title)
+            .collect();
+        assert_eq!(titles, ["Song 1", "Song 3", "Unsaid"]);
+    }
+
+    #[test]
+    fn a_pasted_link_to_a_preview_is_answered_as_before() {
+        const LINK: &str = r#"{"kind":"track","id":5,"title":"Short","policy":"SNIP","user":{"username":"U"},"permalink_url":"https://soundcloud.com/uploader/short"}"#;
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, LINK),
+        ]));
+        let tracks = cloud
+            .resolve("https://soundcloud.com/uploader/short")
+            .unwrap();
+        assert_eq!(tracks.len(), 1);
+    }
+
+    #[test]
+    fn a_release_counts_without_its_previews_and_one_of_only_previews_is_not_found() {
+        let some = set_of(
+            3,
+            &[
+                entry(1, "SNIP"),
+                r#"{"id":2,"policy":"SNIP"}"#.into(),
+                entry(3, "ALLOW"),
+            ],
+        );
+        assert_eq!(map_found_collection(&some).unwrap().track_count, Some(1));
+        assert_eq!(map_collection(&some).unwrap().track_count, Some(1));
+
+        let only = set_of(2, &[entry(1, "SNIP"), r#"{"id":2,"policy":"SNIP"}"#.into()]);
+        assert_eq!(map_found_collection(&only), None);
+        // The listener's own lists keep it, with an honest count.
+        assert_eq!(map_collection_summary(&only).unwrap().track_count, Some(0));
+
+        // Not every entry was sent, so nothing says the rest are previews.
+        let unsure = set_of(9, &[entry(1, "SNIP")]);
+        assert_eq!(map_found_collection(&unsure).unwrap().track_count, Some(8));
+        let empty = set_of(0, &[]);
+        assert!(map_found_collection(&empty).is_some());
+    }
+
+    #[test]
+    fn a_release_page_is_full_of_songs_that_play_and_asks_for_no_preview() {
+        // Sixty previews, sent by id alone as SoundCloud does, and then two whole songs.
+        let mut entries: Vec<String> = (1..=60)
+            .map(|n| format!(r#"{{"id":{n},"policy":"SNIP"}}"#))
+            .collect();
+        entries.extend([entry(61, "ALLOW"), entry(62, "MONETIZE")]);
+        let body: &'static str = Box::leak(set_of(62, &entries).to_string().into_boxed_str());
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, body),
+        ]));
+        let page = cloud.artist_tracks(LONG_MIX, None).unwrap();
+        assert_eq!(page.tracks.len(), 2);
+        assert_eq!(page.next, None);
+        assert_eq!(cloud.http.seen().len(), 3, "no preview is asked for");
+    }
+
+    #[test]
+    fn an_artist_with_only_previews_ends_with_an_empty_list() {
+        const USER: &str = r#"{"kind":"user","id":9,"username":"U","permalink_url":"https://soundcloud.com/uploader"}"#;
+        let body: &'static str = Box::leak(
+            format!(
+                r#"{{"collection":[{}],"next_href":null}}"#,
+                entry(1, "SNIP")
+            )
+            .into_boxed_str(),
+        );
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, USER),
+            Reply::Ok(200, None, body),
+        ]));
+        let page = cloud
+            .artist_tracks("https://soundcloud.com/uploader", None)
+            .unwrap();
+        assert!(page.tracks.is_empty());
+        assert_eq!(page.next, None);
+        assert!(!page.incomplete);
     }
 
     #[test]
