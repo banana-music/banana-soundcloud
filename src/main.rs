@@ -161,6 +161,11 @@ fn send_general(
         Err(mpsc::TrySendError::Disconnected(_)) => return Err("browse worker stopped".into()),
     };
     match refused {
+        // A sign-in that waits in the queue would undo a sign-out that is left out. Ending forgets both.
+        HostMessage::Account {
+            action: AccountAction::SignOut,
+            ..
+        } => Err("browse worker queue is full at a sign-out".into()),
         HostMessage::Search { id, .. }
         | HostMessage::CatalogSearch { id, .. }
         | HostMessage::AccountToken { id, .. }
@@ -659,6 +664,15 @@ mod search_tests {
             Ok(HostMessage::Artist { id: 1, .. })
         ));
         assert!(answers.try_recv().is_err(), "one answer");
+
+        // A sign-out is never left out: a sign-in before it in the queue would win.
+        send_general(&requests, page(4), &writer).unwrap();
+        let sign_out = HostMessage::Account {
+            id: 5,
+            action: AccountAction::SignOut,
+        };
+        assert!(send_general(&requests, sign_out, &writer).is_err());
+        assert!(answers.try_recv().is_err());
         drop(pending);
         assert!(send_general(&requests, page(3), &writer).is_err());
     }
