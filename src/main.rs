@@ -139,22 +139,47 @@ fn run() -> Result<(), String> {
                         id,
                         action: AccountAction::SignOut,
                     },
+                    &writer,
                 )?;
             }
-            other => send_general(&requests, other)?,
+            other => send_general(&requests, other, &writer)?,
         }
     }
     Ok(())
 }
 
+/// Hands a request to the browse worker. With its queue full, as on a very slow connection, the request is answered as
+/// failed and the ones before it go on.
 fn send_general(
     requests: &mpsc::SyncSender<HostMessage>,
     message: HostMessage,
+    writer: &Mutex<impl Write>,
 ) -> Result<(), String> {
-    requests.try_send(message).map_err(|error| match error {
-        mpsc::TrySendError::Full(_) => "browse worker queue is full".into(),
-        mpsc::TrySendError::Disconnected(_) => "browse worker stopped".into(),
-    })
+    let refused = match requests.try_send(message) {
+        Ok(()) => return Ok(()),
+        Err(mpsc::TrySendError::Full(refused)) => refused,
+        Err(mpsc::TrySendError::Disconnected(_)) => return Err("browse worker stopped".into()),
+    };
+    match refused {
+        // A sign-in that waits in the queue would undo a sign-out that is left out. Ending forgets both.
+        HostMessage::Account {
+            action: AccountAction::SignOut,
+            ..
+        } => Err("browse worker queue is full at a sign-out".into()),
+        HostMessage::Search { id, .. }
+        | HostMessage::CatalogSearch { id, .. }
+        | HostMessage::AccountToken { id, .. }
+        | HostMessage::Account { id, .. }
+        | HostMessage::Resolve { id, .. }
+        | HostMessage::Artist { id, .. }
+        | HostMessage::Collection { id, .. }
+        | HostMessage::Related { id, .. }
+        | HostMessage::ArtistTracks { id, .. }
+        | HostMessage::Library { id, .. } => {
+            send(writer, &Failure::code(ErrorCode::Failed).into_message(id))
+        }
+        HostMessage::Hello { .. } | HostMessage::Shutdown => Ok(()),
+    }
 }
 
 const CATALOG_TRACK_WAIT: Duration = Duration::from_millis(1500);
@@ -616,6 +641,40 @@ mod search_tests {
         fn drop(&mut self) {
             self.release();
         }
+    }
+
+    #[test]
+    fn a_page_that_finds_the_queue_full_fails_and_the_add_on_goes_on() {
+        let (frames, answers) = mpsc::channel();
+        let writer = Mutex::new(FrameSink(frames));
+        let (requests, pending) = mpsc::sync_channel(1);
+        let page = |id| HostMessage::Artist {
+            id,
+            target: "https://soundcloud.com/artist".into(),
+        };
+        for id in [1, 2] {
+            send_general(&requests, page(id), &writer).unwrap();
+        }
+        assert!(matches!(
+            answers.try_recv(),
+            Ok(AddonMessage::Error { id: 2, .. })
+        ));
+        assert!(matches!(
+            pending.try_recv(),
+            Ok(HostMessage::Artist { id: 1, .. })
+        ));
+        assert!(answers.try_recv().is_err(), "one answer");
+
+        // A sign-out is never left out: a sign-in before it in the queue would win.
+        send_general(&requests, page(4), &writer).unwrap();
+        let sign_out = HostMessage::Account {
+            id: 5,
+            action: AccountAction::SignOut,
+        };
+        assert!(send_general(&requests, sign_out, &writer).is_err());
+        assert!(answers.try_recv().is_err());
+        drop(pending);
+        assert!(send_general(&requests, page(3), &writer).is_err());
     }
 
     #[test]
