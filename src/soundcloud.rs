@@ -383,7 +383,7 @@ impl<H: Http> SoundCloud<H> {
         if value.get("kind").and_then(Value::as_str) != Some("track") {
             return Err(Failure::code(ErrorCode::Unsupported));
         }
-        // A pasted link names one song, so it is answered even when it is only a preview: nothing is listed here.
+        // A pasted link names one song, so it is answered even when SoundCloud holds it back: nothing is listed here.
         let track = map_any_track(&value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
         Ok(vec![track])
     }
@@ -1271,20 +1271,24 @@ fn parse_related(body: &[u8], seed: u64) -> Result<Vec<Track>, Failure> {
 fn plays_in_full(track: &Value) -> bool {
     let text = |key: &str| track.get(key).and_then(Value::as_str);
     !is_private(track)
-        && !is_preview(track)
-        && text("policy") != Some("BLOCK")
+        && !is_withheld(track)
         && track.get("streamable").and_then(Value::as_bool) != Some(false)
         && text("embeddable_by").is_none_or(|by| by == "all")
 }
 
-/// Whether SoundCloud only gives a 30-second preview of a track. One that says nothing about it is not taken for one.
-fn is_preview(track: &Value) -> bool {
-    track.get("policy").and_then(Value::as_str) == Some("SNIP")
+/// Whether SoundCloud holds a track back: it gives a 30-second preview of it (`SNIP`) or no sound at all (`BLOCK`).
+/// One that says nothing about it is not taken for either.
+fn is_withheld(track: &Value) -> bool {
+    matches!(
+        track.get("policy").and_then(Value::as_str),
+        Some("SNIP" | "BLOCK")
+    )
 }
 
-/// Maps one api-v2 track object of a list. `None` for a preview, which no list holds, and as [`map_any_track`].
+/// Maps one api-v2 track object of a list. `None` for a preview or a blocked song, which no list holds, and as
+/// [`map_any_track`].
 pub fn map_track(value: &Value) -> Option<Track> {
-    if is_preview(value) {
+    if is_withheld(value) {
         return None;
     }
     map_any_track(value)
@@ -1520,25 +1524,26 @@ fn set_permalink(value: &Value) -> Option<String> {
     })
 }
 
-/// The songs of an album or playlist that are previews. SoundCloud marks them also on the entries it sends only an id for.
-fn previews_in(playlist: &Value) -> u64 {
+/// The songs of an album or playlist that are held back. SoundCloud marks them also on the entries it sends only an id
+/// for.
+fn withheld_in(playlist: &Value) -> u64 {
     all_entries(playlist)
         .iter()
-        .filter(|entry| is_preview(entry))
+        .filter(|entry| is_withheld(entry))
         .count() as u64
 }
 
-/// How many songs an album or playlist says it has, without its previews.
+/// How many songs an album or playlist says it has, without the ones held back.
 fn listed_count(playlist: &Value) -> Option<u32> {
     let count = playlist.get("track_count").and_then(Value::as_u64)?;
-    u32::try_from(count.saturating_sub(previews_in(playlist))).ok()
+    u32::try_from(count.saturating_sub(withheld_in(playlist))).ok()
 }
 
-/// An album or playlist found by a search or on an artist's page: left out when every one of its songs is a preview.
+/// An album or playlist found by a search or on an artist's page: left out when every one of its songs is held back.
 fn map_found_collection(value: &Value) -> Option<CollectionSummary> {
-    let previews = previews_in(value);
+    let withheld = withheld_in(value);
     let count = value.get("track_count").and_then(Value::as_u64);
-    if previews > 0 && count.is_some_and(|count| previews >= count) {
+    if withheld > 0 && count.is_some_and(|count| withheld >= count) {
         return None;
     }
     map_collection_summary(value)
@@ -1990,12 +1995,12 @@ fn all_entries(playlist: &Value) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// The entries of an album or playlist that are listed, in its order. Previews are dropped before the list is cut into
-/// pages, so a page is full and none is read for nothing.
+/// The entries of an album or playlist that are listed, in its order. Held back songs are dropped before the list is cut
+/// into pages, so a page is full and none is read for nothing.
 fn playlist_entries(playlist: &Value) -> Vec<&Value> {
     all_entries(playlist)
         .iter()
-        .filter(|entry| !is_preview(entry))
+        .filter(|entry| !is_withheld(entry))
         .collect()
 }
 
@@ -3956,7 +3961,7 @@ mod tests {
         );
     }
 
-    /// A playlist entry of a whole song, or of a preview when `policy` is `SNIP`.
+    /// A playlist entry of a whole song, or of a held back one when `policy` is `SNIP` or `BLOCK`.
     fn entry(n: u64, policy: &str) -> String {
         format!(
             r#"{{"id":{n},"title":"Song {n}","policy":"{policy}","user":{{"username":"U"}},"permalink_url":"https://soundcloud.com/uploader/song-{n}"}}"#
@@ -3972,7 +3977,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_holds_no_preview_and_a_track_that_says_nothing_stays() {
+    fn a_list_holds_no_preview_or_blocked_song_and_a_track_that_says_nothing_stays() {
         let body = format!(
             r#"{{"collection":[{},{},{},{{"id":4,"title":"Unsaid","user":{{"username":"U"}},"permalink_url":"https://soundcloud.com/uploader/unsaid"}}]}}"#,
             entry(1, "ALLOW"),
@@ -3984,7 +3989,7 @@ mod tests {
             .into_iter()
             .map(|track| track.title)
             .collect();
-        assert_eq!(titles, ["Song 1", "Song 3", "Unsaid"]);
+        assert_eq!(titles, ["Song 1", "Unsaid"]);
     }
 
     #[test]
@@ -4014,7 +4019,10 @@ mod tests {
         assert_eq!(map_found_collection(&some).unwrap().track_count, Some(1));
         assert_eq!(map_collection(&some).unwrap().track_count, Some(1));
 
-        let only = set_of(2, &[entry(1, "SNIP"), r#"{"id":2,"policy":"SNIP"}"#.into()]);
+        let only = set_of(
+            2,
+            &[entry(1, "SNIP"), r#"{"id":2,"policy":"BLOCK"}"#.into()],
+        );
         assert_eq!(map_found_collection(&only), None);
         // The listener's own lists keep it, with an honest count.
         assert_eq!(map_collection_summary(&only).unwrap().track_count, Some(0));
