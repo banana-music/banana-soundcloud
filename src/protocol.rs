@@ -25,12 +25,13 @@ pub const MAX_URL_BYTES: usize = 500;
 /// The limit for each optional list in a search answer.
 pub const MAX_CATALOG_RESULTS: usize = 10;
 /// The capabilities this add-on declares, in the order the hello frame lists them.
-pub const CAPABILITIES: [&str; 7] = [
+pub const CAPABILITIES: [&str; 8] = [
     "search",
     "catalogSearch",
     "resolve",
     "browse",
     "browseTracks",
+    "related",
     "account",
     "library",
 ];
@@ -120,6 +121,13 @@ pub enum HostMessage {
         target: String,
     },
     Collection {
+        id: u32,
+        #[serde(rename = "ref")]
+        target: String,
+    },
+    /// Songs SoundCloud considers similar to one track, named by its link. Answered with a `results` frame. Sent only
+    /// because the hello listed `related`.
+    Related {
         id: u32,
         #[serde(rename = "ref")]
         target: String,
@@ -492,7 +500,7 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("search" | "catalogSearch") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
         Some("artist") => &["type", "id", "ref"],
-        Some("collection") => &["type", "id", "ref"],
+        Some("collection" | "related") => &["type", "id", "ref"],
         Some(kind @ ("artistTracks" | "library")) => {
             // The cursor is left out of the first page's request, so both shapes are exact.
             let has_cursor = object.contains_key("cursor");
@@ -695,7 +703,7 @@ mod tests {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             name: Some("SoundCloud (unofficial)".into()),
         };
-        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","catalogSearch","resolve","browse","browseTracks","account","library"],"name":"SoundCloud (unofficial)"}"#;
+        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","catalogSearch","resolve","browse","browseTracks","related","account","library"],"name":"SoundCloud (unofficial)"}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
         assert_eq!(decode_addon(expected_body.as_bytes()).unwrap(), message);
         // Name is optional.

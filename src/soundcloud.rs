@@ -387,6 +387,44 @@ impl<H: Http> SoundCloud<H> {
         Ok(vec![track])
     }
 
+    /// The songs SoundCloud considers similar to the track at `url`, without signing in. Only songs the official player
+    /// can play in full are kept: previews, blocked, private and non-embeddable ones are left out, and so is the track
+    /// itself. SoundCloud often has none for a song it only previews, so an empty list is an ordinary answer.
+    pub fn related(&mut self, url: &str) -> Result<Vec<Track>, Failure> {
+        let target =
+            canonical_permalink(url.trim()).ok_or_else(|| Failure::code(ErrorCode::Unsupported))?;
+        let deadline = Instant::now() + self.budget;
+        let body = self.api_get(
+            |client_id| {
+                format!(
+                    "{API_BASE}/resolve?url={}&client_id={client_id}",
+                    encode_component(&target)
+                )
+            },
+            deadline,
+            MAX_API_BYTES,
+        )?;
+        let seed: Value =
+            serde_json::from_slice(&body).map_err(|_| Failure::code(ErrorCode::Failed))?;
+        if seed.get("kind").and_then(Value::as_str) != Some("track") {
+            return Err(Failure::code(ErrorCode::Unsupported));
+        }
+        let id = seed
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+        let body = self.api_get(
+            |client_id| {
+                format!(
+                    "{API_BASE}/tracks/{id}/related?client_id={client_id}&limit={MAX_TRACKS}&offset=0"
+                )
+            },
+            deadline,
+            MAX_API_BYTES,
+        )?;
+        parse_related(&body, id)
+    }
+
     /// Fetches public artist profile info, recent tracks and albums/playlists for a SoundCloud user permalink or id.
     pub fn artist(
         &mut self,
@@ -1209,6 +1247,32 @@ pub fn parse_search(body: &[u8]) -> Result<Vec<Track>, Failure> {
         .filter_map(map_track)
         .take(MAX_TRACKS)
         .collect())
+}
+
+fn parse_related(body: &[u8], seed: u64) -> Result<Vec<Track>, Failure> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| Failure::code(ErrorCode::Failed))?;
+    let collection = value
+        .get("collection")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+    Ok(collection
+        .iter()
+        .filter(|track| track.get("id").and_then(Value::as_u64) != Some(seed))
+        .filter(|track| plays_in_full(track))
+        .filter_map(map_track)
+        .take(MAX_TRACKS)
+        .collect())
+}
+
+/// Whether the official player plays the whole song for a listener here. SoundCloud marks a 30-second preview `SNIP`
+/// and a song it withholds in this country `BLOCK`.
+fn plays_in_full(track: &Value) -> bool {
+    let text = |key: &str| track.get(key).and_then(Value::as_str);
+    !is_private(track)
+        && !matches!(text("policy"), Some("SNIP" | "BLOCK"))
+        && track.get("streamable").and_then(Value::as_bool) != Some(false)
+        && text("embeddable_by").is_none_or(|by| by == "all")
 }
 
 /// Maps one api-v2 track object to a `Track`, or `None` when a required field is missing or fails the host's rules.
@@ -2627,6 +2691,41 @@ mod tests {
         assert!(cloud.http.seen().is_empty());
         // A query of exactly 120 bytes after trimming is allowed.
         assert_eq!("q".repeat(MAX_QUERY_BYTES).len(), MAX_QUERY_BYTES);
+    }
+
+    #[test]
+    fn related_keeps_only_other_songs_that_play_in_full() {
+        const RELATED: &str = r#"{"collection":[
+            {"id":987,"title":"The seed","user":{"username":"A"},"permalink_url":"https://soundcloud.com/a/seed","policy":"ALLOW"},
+            {"id":1,"title":"Full","user":{"username":"B"},"permalink_url":"https://soundcloud.com/b/full","policy":"ALLOW","streamable":true,"embeddable_by":"all","sharing":"public"},
+            {"id":2,"title":"Ads","user":{"username":"B"},"permalink_url":"https://soundcloud.com/b/ads","policy":"MONETIZE"},
+            {"id":3,"title":"Preview","user":{"username":"B"},"permalink_url":"https://soundcloud.com/b/preview","policy":"SNIP"},
+            {"id":4,"title":"Blocked","user":{"username":"B"},"permalink_url":"https://soundcloud.com/b/blocked","policy":"BLOCK"},
+            {"id":5,"title":"Not streamable","user":{"username":"B"},"permalink_url":"https://soundcloud.com/b/no-stream","streamable":false},
+            {"id":6,"title":"Owner embeds only","user":{"username":"B"},"permalink_url":"https://soundcloud.com/b/no-embed","embeddable_by":"me"},
+            {"id":7,"title":"Private","user":{"username":"B"},"permalink_url":"https://soundcloud.com/b/private","sharing":"private"}
+        ]}"#;
+        let mut cloud = SoundCloud::new(FakeHttp::new(vec![
+            Reply::Ok(200, None, HOME),
+            Reply::Ok(200, None, APP_JS),
+            Reply::Ok(200, None, RESOLVE_FIXTURE),
+            Reply::Ok(200, None, RELATED),
+        ]));
+        let tracks = cloud
+            .related("https://soundcloud.com/artist-name/resolved-song")
+            .unwrap();
+        let titles: Vec<&str> = tracks.iter().map(|track| track.title.as_str()).collect();
+        assert_eq!(titles, ["Full", "Ads"]);
+        assert_eq!(
+            cloud.http.seen()[3],
+            format!("{API_BASE}/tracks/987/related?client_id={OLD_ID}&limit=50&offset=0")
+        );
+        assert_eq!(
+            cloud
+                .related("https://soundcloud.com/artist-name")
+                .unwrap_err(),
+            Failure::code(ErrorCode::Unsupported)
+        );
     }
 
     #[test]

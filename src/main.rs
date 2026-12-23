@@ -434,6 +434,10 @@ fn serve_general(
                 },
                 Err(failure) => failure.into_message(id),
             },
+            HostMessage::Related { id, target } => match cloud.related(&target) {
+                Ok(tracks) => AddonMessage::Results { id, tracks },
+                Err(failure) => failure.into_message(id),
+            },
             HostMessage::ArtistTracks { id, target, cursor } => {
                 match cloud.artist_tracks(&target, cursor.as_deref()) {
                     Ok(page) => AddonMessage::ArtistTracks {
