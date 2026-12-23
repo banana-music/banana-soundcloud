@@ -191,3 +191,18 @@ fn a_request_before_hello_or_with_unknown_fields_is_refused_without_an_answer() 
         "the bad request got no answer"
     );
 }
+
+/// A clean Windows has no Visual C++ runtime, and a program that needs it does not start there. `RUSTFLAGS` in the
+/// environment replaces `.cargo/config.toml`, so the finished program is what counts.
+#[test]
+fn the_program_needs_no_visual_c_runtime() {
+    let program = std::fs::read(env!("CARGO_BIN_EXE_banana-soundcloud")).unwrap();
+    let needs = |name: &[u8]| {
+        program
+            .windows(name.len())
+            .any(|bytes| bytes.eq_ignore_ascii_case(name))
+    };
+    assert!(needs(b"kernel32.dll"), "the names can be found");
+    assert!(!needs(b"vcruntime140"));
+    assert!(!needs(b"msvcp140"));
+}

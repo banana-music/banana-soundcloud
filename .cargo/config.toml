@@ -1,0 +1,4 @@
+# Links Microsoft's C runtime into the program. Otherwise it needs VCRUNTIME140.dll, which a clean Windows does not have,
+# and Banana can only say that the add-on didn't start.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
