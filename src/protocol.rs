@@ -25,7 +25,7 @@ pub const MAX_URL_BYTES: usize = 500;
 /// The limit for each optional list in a search answer.
 pub const MAX_CATALOG_RESULTS: usize = 10;
 /// The capabilities this add-on declares, in the order the hello frame lists them.
-pub const CAPABILITIES: [&str; 8] = [
+pub const CAPABILITIES: [&str; 9] = [
     "search",
     "catalogSearch",
     "resolve",
@@ -34,8 +34,12 @@ pub const CAPABILITIES: [&str; 8] = [
     "related",
     "account",
     "library",
+    "home",
 ];
 /// The longest cursor for a page of a list, in bytes. Banana refuses a longer one.
+/// The rows of playlists a `picks` shelf holds, and the playlists in one.
+pub const MAX_HOME_ROWS: usize = 3;
+pub const MAX_HOME_PICKS: usize = 20;
 pub const MAX_CURSOR_BYTES: usize = 400;
 /// The most account token bytes the add-on will accept.
 pub const MAX_ACCOUNT_TOKEN_BYTES: usize = 4096;
@@ -149,7 +153,36 @@ pub enum HostMessage {
         #[serde(default)]
         cursor: Option<String>,
     },
+    /// One shelf of Banana's Home. Sent only because the hello listed `home`.
+    Home {
+        id: u32,
+        shelf: HomeShelf,
+    },
     Shutdown,
+}
+
+/// A shelf of Home.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomeShelf {
+    /// SoundCloud's trending songs. No account.
+    Trending,
+    /// The playlists SoundCloud picks for everyone. No account.
+    Picks,
+    /// The songs the account played lately on SoundCloud.
+    Recent,
+    /// New songs from the artists the account follows.
+    Feed,
+    /// Songs SoundCloud picks for the account.
+    ForYou,
+}
+
+/// A row of playlists under SoundCloud's own title.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomeRow {
+    pub title: String,
+    pub collections: Vec<CollectionSummary>,
 }
 
 /// A list of the signed-in account.
@@ -342,6 +375,14 @@ pub enum AddonMessage {
         #[serde(default, skip_serializing_if = "is_false")]
         incomplete: bool,
     },
+    /// A shelf of Home: `picks` fills `rows`, every other shelf `tracks`. An empty shelf has neither.
+    Home {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tracks: Vec<Track>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rows: Vec<HomeRow>,
+    },
     /// Account state. `signInWindow: true` is sent only when the host hello had it, and only with `signedIn: false`.
     Account {
         id: u32,
@@ -398,7 +439,8 @@ impl AddonMessage {
             | Self::Artist { tracks, .. }
             | Self::Collection { tracks, .. }
             | Self::ArtistTracks { tracks, .. }
-            | Self::Library { tracks, .. } => tracks,
+            | Self::Library { tracks, .. }
+            | Self::Home { tracks, .. } => tracks,
             Self::Hello { .. }
             | Self::Catalog { .. }
             | Self::Account { .. }
@@ -420,7 +462,7 @@ impl AddonMessage {
                 name,
             } => {
                 *protocol == PROTOCOL
-                    && capabilities.len() <= 8
+                    && capabilities.len() <= CAPABILITIES.len()
                     && capabilities
                         .iter()
                         .all(|c| CAPABILITIES.contains(&c.as_str()))
@@ -452,6 +494,13 @@ impl AddonMessage {
                     && collections.len() <= MAX_COLLECTIONS
                     && artists.len() <= MAX_COLLECTIONS
                     && next.as_deref().is_none_or(is_cursor)
+            }
+            Self::Home { tracks, rows, .. } => {
+                tracks.len() <= MAX_TRACKS
+                    && rows.len() <= MAX_HOME_ROWS
+                    && rows
+                        .iter()
+                        .all(|row| row.collections.len() <= MAX_HOME_PICKS)
             }
             Self::Account {
                 signed_in,
@@ -703,7 +752,7 @@ mod tests {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             name: Some("SoundCloud (unofficial)".into()),
         };
-        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","catalogSearch","resolve","browse","browseTracks","related","account","library"],"name":"SoundCloud (unofficial)"}"#;
+        let expected_body = r#"{"type":"hello","protocol":1,"capabilities":["search","catalogSearch","resolve","browse","browseTracks","related","account","library","home"],"name":"SoundCloud (unofficial)"}"#;
         assert_eq!(encode_frame(&message).unwrap(), framed(expected_body));
         assert_eq!(decode_addon(expected_body.as_bytes()).unwrap(), message);
         // Name is optional.

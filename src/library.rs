@@ -83,7 +83,7 @@ impl Account {
             .map(|session| session.display.clone())
     }
 
-    fn session(&self) -> Option<Arc<Session>> {
+    pub(crate) fn session(&self) -> Option<Arc<Session>> {
         self.0.lock().expect("account state").session.clone()
     }
 

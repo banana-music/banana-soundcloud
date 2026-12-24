@@ -67,7 +67,8 @@ fn manifest_has_exactly_the_documented_fields_and_values() {
             "browseTracks",
             "related",
             "account",
-            "library"
+            "library",
+            "home"
         ])
     );
 }
@@ -131,6 +132,7 @@ fn manifest_text_and_paths_follow_the_host_limits() {
                     | "play"
                     | "account"
                     | "library"
+                    | "home"
             )
         )
     }));
