@@ -245,7 +245,12 @@ pub struct SoundCloud<H: Http> {
     pub(crate) budget: Duration,
     tracks: Arc<Mutex<TracksState>>,
     pub(crate) account: Account,
+    /// Until when Home and the account's lists ask nothing, after SoundCloud said to slow down.
+    quiet_until: Arc<Mutex<Option<Instant>>>,
 }
+
+/// How long to stay quiet when SoundCloud says to slow down without saying for how long.
+const QUIET_DEFAULT: Duration = Duration::from_secs(30);
 
 /// What the add-on itself found out while listing an artist's tracks, shared by its workers. A cursor comes from the host
 /// and is only believed as far as this says: the artist behind a permalink is the one SoundCloud named for it, and a
@@ -279,7 +284,36 @@ impl<H: Http> SoundCloud<H> {
             budget: OPERATION_BUDGET,
             tracks: Arc::default(),
             account: Account::default(),
+            quiet_until: Arc::default(),
         }
+    }
+
+    /// Runs `read` unless SoundCloud said to slow down a moment ago, and remembers when it says so now.
+    pub(crate) fn unless_told_to_wait<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let left = self
+            .quiet_until
+            .lock()
+            .expect("quiet time")
+            .and_then(|until| until.checked_duration_since(Instant::now()));
+        if let Some(left) = left {
+            return Err(Failure {
+                code: ErrorCode::RateLimited,
+                retry_after_ms: u64::try_from(left.as_millis()).ok(),
+            });
+        }
+        let answer = read(self);
+        if let Err(failure) = &answer
+            && failure.code == ErrorCode::RateLimited
+        {
+            let wait = failure
+                .retry_after_ms
+                .map_or(QUIET_DEFAULT, Duration::from_millis);
+            *self.quiet_until.lock().expect("quiet time") = Instant::now().checked_add(wait);
+        }
+        answer
     }
 
     /// The account this client reads its library as, shared with every copy made by [`Self::share`].
@@ -306,6 +340,7 @@ impl<H: Http> SoundCloud<H> {
             budget: self.budget,
             tracks: Arc::clone(&self.tracks),
             account: self.account.clone(),
+            quiet_until: Arc::clone(&self.quiet_until),
         }
     }
 
@@ -2170,6 +2205,7 @@ mod tests {
             budget: OPERATION_BUDGET,
             tracks: Arc::default(),
             account: Account::default(),
+            quiet_until: Arc::default(),
         };
         assert!(!refresh.search("night drive").unwrap().is_empty());
         assert_eq!(search.cached_client_id().as_deref(), Some(NEW_ID));

@@ -204,6 +204,14 @@ impl<H: Http> SoundCloud<H> {
         list: LibraryList,
         cursor: Option<&str>,
     ) -> Result<LibraryPage, Failure> {
+        self.unless_told_to_wait(|cloud| cloud.library_now(list, cursor))
+    }
+
+    fn library_now(
+        &mut self,
+        list: LibraryList,
+        cursor: Option<&str>,
+    ) -> Result<LibraryPage, Failure> {
         let signed_out = || Failure::code(ErrorCode::SignedOut);
         let session = self.account.session().ok_or_else(signed_out)?;
         let user_id = session

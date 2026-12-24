@@ -72,6 +72,10 @@ fn kind(value: &Value) -> Option<&str> {
 impl<H: Http> SoundCloud<H> {
     /// One shelf of Home.
     pub fn home(&mut self, shelf: HomeShelf) -> Result<HomePage, Failure> {
+        self.unless_told_to_wait(|cloud| cloud.home_now(shelf))
+    }
+
+    fn home_now(&mut self, shelf: HomeShelf) -> Result<HomePage, Failure> {
         let deadline = Instant::now() + self.budget;
         match shelf {
             HomeShelf::Trending => {
@@ -345,6 +349,26 @@ mod tests {
         signed_in(&cloud);
         assert_eq!(titles(&cloud.home(HomeShelf::ForYou).unwrap()), ["Yours"]);
         assert_eq!(fake.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn after_too_many_requests_no_other_shelf_or_list_is_asked_for() {
+        let (mut cloud, fake) = cloud(429, "");
+        signed_in(&cloud);
+        let mut worker = cloud.share();
+        assert!(cloud.home(HomeShelf::Recent).is_err());
+        let asked = fake.asked.lock().unwrap().len();
+        for failure in [
+            cloud.home(HomeShelf::Trending).unwrap_err(),
+            worker.home(HomeShelf::Feed).unwrap_err(),
+            worker
+                .library(crate::protocol::LibraryList::Likes, None)
+                .unwrap_err(),
+        ] {
+            assert_eq!(failure.code, ErrorCode::RateLimited);
+            assert!(failure.retry_after_ms.is_some_and(|ms| ms <= 30_000));
+        }
+        assert_eq!(fake.asked.lock().unwrap().len(), asked);
     }
 
     #[test]
