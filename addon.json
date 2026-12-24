@@ -10,6 +10,6 @@
   "provider": {
     "source": "soundcloud",
     "executable": "bin/banana-soundcloud.exe",
-    "capabilities": ["search", "catalogSearch", "resolve", "browse", "browseTracks", "related", "account", "library"]
+    "capabilities": ["search", "catalogSearch", "resolve", "browse", "browseTracks", "related", "account", "library", "home"]
   }
 }

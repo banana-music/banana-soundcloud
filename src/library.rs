@@ -83,7 +83,7 @@ impl Account {
             .map(|session| session.display.clone())
     }
 
-    fn session(&self) -> Option<Arc<Session>> {
+    pub(crate) fn session(&self) -> Option<Arc<Session>> {
         self.0.lock().expect("account state").session.clone()
     }
 
@@ -200,6 +200,14 @@ impl<H: Http> SoundCloud<H> {
     /// page and otherwise the `next` of the page before. Without a session, or when SoundCloud no longer takes it, the answer
     /// is `signedOut`.
     pub fn library(
+        &mut self,
+        list: LibraryList,
+        cursor: Option<&str>,
+    ) -> Result<LibraryPage, Failure> {
+        self.unless_told_to_wait(|cloud| cloud.library_now(list, cursor))
+    }
+
+    fn library_now(
         &mut self,
         list: LibraryList,
         cursor: Option<&str>,

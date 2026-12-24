@@ -4,8 +4,8 @@
 use banana_soundcloud::library::{Account, Session};
 use banana_soundcloud::protocol::{
     AccountAction, AddonMessage, CAPABILITIES, ErrorCode, FEATURES_ENV, FrameError, FrameReader,
-    HostMessage, LibraryList, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, reads_track_dates,
-    write_frame,
+    HomeShelf, HostMessage, LibraryList, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame,
+    reads_track_dates, write_frame,
 };
 use banana_soundcloud::soundcloud::{
     CatalogSearch, Failure, Http, OPERATION_BUDGET, RealHttp, SoundCloud, verify_web_session,
@@ -65,26 +65,34 @@ fn run() -> Result<(), String> {
     let cloud = SoundCloud::new(RealHttp::default());
     let account = cloud.account();
     let mut searches = start_search_workers(&cloud, &writer)?;
-    // The account's lists have a worker of their own, so a long library never holds up a page the user opens or a sign-out.
-    let mut library_cloud = cloud.share();
-    let library_writer = Arc::clone(&writer);
-    let (lists, wanted) = mpsc::sync_channel::<(u32, LibraryList, Option<String>)>(8);
+    // The account's lists and Home have a worker of their own, so neither holds up a page the user opens or a sign-out.
+    // It takes one request at a time.
+    let mut list_cloud = cloud.share();
+    let list_writer = Arc::clone(&writer);
+    let (lists, wanted) = mpsc::sync_channel::<(u32, Listing)>(16);
     thread::Builder::new()
         .name("soundcloud-library".into())
         .spawn(move || {
-            for (id, list, cursor) in wanted {
-                let answer = match library_cloud.library(list, cursor.as_deref()) {
-                    Ok(page) => AddonMessage::Library {
+            for (id, listing) in wanted {
+                let answer = match listing {
+                    Listing::Library(list, cursor) => list_cloud
+                        .library(list, cursor.as_deref())
+                        .map(|page| AddonMessage::Library {
+                            id,
+                            tracks: page.tracks,
+                            collections: page.collections,
+                            artists: page.artists,
+                            next: page.next,
+                            incomplete: page.incomplete,
+                        }),
+                    Listing::Home(shelf) => list_cloud.home(shelf).map(|page| AddonMessage::Home {
                         id,
                         tracks: page.tracks,
-                        collections: page.collections,
-                        artists: page.artists,
-                        next: page.next,
-                        incomplete: page.incomplete,
-                    },
-                    Err(failure) => failure.into_message(id),
-                };
-                if send(&library_writer, &answer).is_err() {
+                        rows: page.rows,
+                    }),
+                }
+                .unwrap_or_else(|failure| failure.into_message(id));
+                if send(&list_writer, &answer).is_err() {
                     break;
                 }
             }
@@ -115,17 +123,10 @@ fn run() -> Result<(), String> {
             HostMessage::Search { id, query } => searches.tracks(id, query, &writer)?,
             HostMessage::CatalogSearch { id, query } => searches.catalog(id, query, &writer)?,
             HostMessage::Library { id, list, cursor } => {
-                if let Err(error) = lists.try_send((id, list, cursor)) {
-                    match error {
-                        mpsc::TrySendError::Full(_) => {
-                            let answer = Failure::code(ErrorCode::Failed).into_message(id);
-                            send(&writer, &answer)?;
-                        }
-                        mpsc::TrySendError::Disconnected(_) => {
-                            return Err("library worker stopped".into());
-                        }
-                    }
-                }
+                send_listing(&lists, id, Listing::Library(list, cursor), &writer)?;
+            }
+            HostMessage::Home { id, shelf } => {
+                send_listing(&lists, id, Listing::Home(shelf), &writer)?;
             }
             HostMessage::Account {
                 id,
@@ -146,6 +147,28 @@ fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What the list worker is asked for.
+enum Listing {
+    Library(LibraryList, Option<String>),
+    Home(HomeShelf),
+}
+
+/// Hands a request to the list worker, and answers it as failed when too many wait already.
+fn send_listing(
+    lists: &mpsc::SyncSender<(u32, Listing)>,
+    id: u32,
+    listing: Listing,
+    writer: &Mutex<impl Write>,
+) -> Result<(), String> {
+    match lists.try_send((id, listing)) {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Full(_)) => {
+            send(writer, &Failure::code(ErrorCode::Failed).into_message(id))
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => Err("library worker stopped".into()),
+    }
 }
 
 /// Hands a request to the browse worker. With its queue full, as on a very slow connection, the request is answered as
@@ -175,7 +198,8 @@ fn send_general(
         | HostMessage::Collection { id, .. }
         | HostMessage::Related { id, .. }
         | HostMessage::ArtistTracks { id, .. }
-        | HostMessage::Library { id, .. } => {
+        | HostMessage::Library { id, .. }
+        | HostMessage::Home { id, .. } => {
             send(writer, &Failure::code(ErrorCode::Failed).into_message(id))
         }
         HostMessage::Hello { .. } | HostMessage::Shutdown => Ok(()),
@@ -443,7 +467,8 @@ fn serve_general(
             | HostMessage::Shutdown
             | HostMessage::Search { .. }
             | HostMessage::CatalogSearch { .. }
-            | HostMessage::Library { .. } => {
+            | HostMessage::Library { .. }
+            | HostMessage::Home { .. } => {
                 unreachable!("the frame reader handles these messages")
             }
             HostMessage::Resolve { id, url } => match cloud.resolve(&url) {

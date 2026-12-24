@@ -245,7 +245,12 @@ pub struct SoundCloud<H: Http> {
     pub(crate) budget: Duration,
     tracks: Arc<Mutex<TracksState>>,
     pub(crate) account: Account,
+    /// Until when Home and the account's lists ask nothing, after SoundCloud said to slow down.
+    quiet_until: Arc<Mutex<Option<Instant>>>,
 }
+
+/// How long to stay quiet when SoundCloud says to slow down without saying for how long.
+const QUIET_DEFAULT: Duration = Duration::from_secs(30);
 
 /// What the add-on itself found out while listing an artist's tracks, shared by its workers. A cursor comes from the host
 /// and is only believed as far as this says: the artist behind a permalink is the one SoundCloud named for it, and a
@@ -279,7 +284,36 @@ impl<H: Http> SoundCloud<H> {
             budget: OPERATION_BUDGET,
             tracks: Arc::default(),
             account: Account::default(),
+            quiet_until: Arc::default(),
         }
+    }
+
+    /// Runs `read` unless SoundCloud said to slow down a moment ago, and remembers when it says so now.
+    pub(crate) fn unless_told_to_wait<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let left = self
+            .quiet_until
+            .lock()
+            .expect("quiet time")
+            .and_then(|until| until.checked_duration_since(Instant::now()));
+        if let Some(left) = left {
+            return Err(Failure {
+                code: ErrorCode::RateLimited,
+                retry_after_ms: u64::try_from(left.as_millis()).ok(),
+            });
+        }
+        let answer = read(self);
+        if let Err(failure) = &answer
+            && failure.code == ErrorCode::RateLimited
+        {
+            let wait = failure
+                .retry_after_ms
+                .map_or(QUIET_DEFAULT, Duration::from_millis);
+            *self.quiet_until.lock().expect("quiet time") = Instant::now().checked_add(wait);
+        }
+        answer
     }
 
     /// The account this client reads its library as, shared with every copy made by [`Self::share`].
@@ -306,6 +340,7 @@ impl<H: Http> SoundCloud<H> {
             budget: self.budget,
             tracks: Arc::clone(&self.tracks),
             account: self.account.clone(),
+            quiet_until: Arc::clone(&self.quiet_until),
         }
     }
 
@@ -871,7 +906,11 @@ impl<H: Http> SoundCloud<H> {
     /// The tracks of some entries of a playlist, in their order: the ones SoundCloud sent whole, and the others (it sends
     /// only an id for most of a long playlist) read in one request. An entry that cannot be read is left out. The flag
     /// is true when that request was needed and failed, which is not the same as an entry that is gone.
-    fn entries_to_tracks(&mut self, items: &[&Value], deadline: Instant) -> (Vec<Track>, bool) {
+    pub(crate) fn entries_to_tracks(
+        &mut self,
+        items: &[&Value],
+        deadline: Instant,
+    ) -> (Vec<Track>, bool) {
         enum Slot {
             Ready(Track),
             Stub(u64),
@@ -1020,7 +1059,7 @@ impl<H: Http> SoundCloud<H> {
         Err(Failure::code(ErrorCode::Failed))
     }
 
-    fn api_get(
+    pub(crate) fn api_get(
         &self,
         make_url: impl Fn(&str) -> String,
         deadline: Instant,
@@ -1268,7 +1307,7 @@ fn parse_related(body: &[u8], seed: u64) -> Result<Vec<Track>, Failure> {
 
 /// Whether the official player plays the whole song for a listener here. SoundCloud marks a 30-second preview `SNIP`
 /// and a song it withholds in this country `BLOCK`.
-fn plays_in_full(track: &Value) -> bool {
+pub(crate) fn plays_in_full(track: &Value) -> bool {
     let text = |key: &str| track.get(key).and_then(Value::as_str);
     !is_private(track)
         && !is_withheld(track)
@@ -1333,7 +1372,7 @@ fn map_any_track(value: &Value) -> Option<Track> {
     })
 }
 
-fn clean_text(raw: &str) -> Option<String> {
+pub(crate) fn clean_text(raw: &str) -> Option<String> {
     clean_bounded_text(raw, MAX_TEXT_BYTES)
 }
 
@@ -1540,7 +1579,7 @@ fn listed_count(playlist: &Value) -> Option<u32> {
 }
 
 /// An album or playlist found by a search or on an artist's page: left out when every one of its songs is held back.
-fn map_found_collection(value: &Value) -> Option<CollectionSummary> {
+pub(crate) fn map_found_collection(value: &Value) -> Option<CollectionSummary> {
     let withheld = withheld_in(value);
     let count = value.get("track_count").and_then(Value::as_u64);
     if withheld > 0 && count.is_some_and(|count| withheld >= count) {
@@ -2166,6 +2205,7 @@ mod tests {
             budget: OPERATION_BUDGET,
             tracks: Arc::default(),
             account: Account::default(),
+            quiet_until: Arc::default(),
         };
         assert!(!refresh.search("night drive").unwrap().is_empty());
         assert_eq!(search.cached_client_id().as_deref(), Some(NEW_ID));
