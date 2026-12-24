@@ -563,6 +563,7 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
             }
             return serde_json::from_value(value).map_err(|_| FrameError::Malformed);
         }
+        Some("home") => &["type", "id", "shelf"],
         Some("shutdown") => &["type"],
         _ => return Err(FrameError::Malformed),
     };
@@ -660,6 +661,30 @@ mod tests {
         let mut frame = (body.len() as u32).to_le_bytes().to_vec();
         frame.extend_from_slice(body.as_bytes());
         frame
+    }
+
+    #[test]
+    fn home_is_asked_one_shelf_at_a_time_and_nothing_else() {
+        for (word, shelf) in [
+            ("trending", HomeShelf::Trending),
+            ("picks", HomeShelf::Picks),
+            ("recent", HomeShelf::Recent),
+            ("feed", HomeShelf::Feed),
+            ("forYou", HomeShelf::ForYou),
+        ] {
+            let frame = format!(r#"{{"type":"home","id":4,"shelf":"{word}"}}"#);
+            assert_eq!(
+                decode_host(frame.as_bytes()).unwrap(),
+                HostMessage::Home { id: 4, shelf }
+            );
+        }
+        for bad in [
+            r#"{"type":"home","id":4}"#,
+            r#"{"type":"home","id":4,"shelf":"likes"}"#,
+            r#"{"type":"home","id":4,"shelf":"recent","cursor":"x"}"#,
+        ] {
+            assert!(decode_host(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]
