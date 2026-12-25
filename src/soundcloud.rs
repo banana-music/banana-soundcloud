@@ -8,6 +8,7 @@ use crate::library::{Account, Session, is_private};
 use crate::protocol::{
     AccountToken, AddonMessage, Artist, Collection, CollectionKind, CollectionSummary, ErrorCode,
     MAX_CATALOG_RESULTS, MAX_COLLECTIONS, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track,
+    clean_isrc,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -922,7 +923,7 @@ impl<H: Http> SoundCloud<H> {
         deadline: Instant,
     ) -> (Vec<Track>, bool) {
         enum Slot {
-            Ready(Track),
+            Ready(Box<Track>),
             Stub(u64),
         }
 
@@ -934,7 +935,7 @@ impl<H: Http> SoundCloud<H> {
                 continue;
             }
             if let Some(track) = map_track(item) {
-                slots.push(Slot::Ready(track));
+                slots.push(Slot::Ready(Box::new(track)));
             } else if let Some(id) = item.get("id").and_then(Value::as_u64) {
                 slots.push(Slot::Stub(id));
                 if !missing_ids.contains(&id) {
@@ -979,7 +980,7 @@ impl<H: Http> SoundCloud<H> {
         let mut tracks = Vec::with_capacity(slots.len());
         for slot in slots {
             match slot {
-                Slot::Ready(track) => tracks.push(track),
+                Slot::Ready(track) => tracks.push(*track),
                 Slot::Stub(id) => {
                     if let Some(track) = hydrated.get(&id) {
                         tracks.push(track.clone());
@@ -1353,6 +1354,10 @@ fn map_any_track(value: &Value) -> Option<Track> {
         .pointer("/publisher_metadata/album_title")
         .and_then(Value::as_str)
         .and_then(clean_text);
+    let isrc = value
+        .pointer("/publisher_metadata/isrc")
+        .and_then(Value::as_str)
+        .and_then(clean_isrc);
     let duration_ms = value
         .get("duration")
         .and_then(Value::as_u64)
@@ -1379,6 +1384,7 @@ fn map_any_track(value: &Value) -> Option<Track> {
         artwork_url,
         release_date,
         upload_date,
+        isrc,
     })
 }
 
@@ -2533,6 +2539,7 @@ mod tests {
                 artwork_url: Some("https://i1.sndcdn.com/artworks-abc-large.jpg".into()),
                 release_date: None,
                 upload_date: None,
+                isrc: None,
             }
         );
         assert_eq!(
@@ -2547,6 +2554,7 @@ mod tests {
                 artwork_url: None,
                 release_date: None,
                 upload_date: None,
+                isrc: None,
             }
         );
         // A response that is not a search answer is failed, not empty.
@@ -2873,6 +2881,7 @@ mod tests {
                 artwork_url: None,
                 release_date: None,
                 upload_date: None,
+                isrc: None,
             }
         );
         let seen = cloud.http.seen();
@@ -3086,6 +3095,33 @@ mod tests {
                 (None, None),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn a_track_carries_the_isrc_of_its_label_data_in_its_one_form() {
+        let isrc = |metadata: &str| {
+            let raw = format!(
+                r#"{{"id":1,"title":"T","user":{{"username":"A"}},"permalink_url":"https://soundcloud.com/a/t"{metadata}}}"#
+            );
+            map_track(&serde_json::from_str(&raw).unwrap())
+                .unwrap()
+                .isrc
+        };
+        assert_eq!(
+            isrc(r#","publisher_metadata":{"isrc":"usrc1-76-07839","album_title":"X"}"#).as_deref(),
+            Some("USRC17607839")
+        );
+        for none in [
+            "",
+            r#","publisher_metadata":null"#,
+            r#","publisher_metadata":{"isrc":null}"#,
+            r#","publisher_metadata":{"isrc":""}"#,
+            r#","publisher_metadata":{"isrc":12}"#,
+            r#","publisher_metadata":{"isrc":"n/a"}"#,
+            r#","isrc":"USRC17607839""#,
+        ] {
+            assert_eq!(isrc(none), None, "{none}");
         }
     }
 
