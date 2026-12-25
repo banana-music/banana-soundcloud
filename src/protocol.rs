@@ -252,6 +252,9 @@ pub struct Artist {
     pub permalink: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
+    /// The wide picture across the profile. Only an `artist` answer has it, and only for a Banana that reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,18 +424,46 @@ fn is_cursor(next: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\''))
 }
 
-/// The variable that names the optional fields this Banana reads, and the word for the days of a track.
+/// The variable that names the optional fields this Banana reads.
 pub const FEATURES_ENV: &str = "BANANA_ADDON_FEATURES";
-const TRACK_DATES: &str = "trackDates";
 
-/// Whether the features a Banana named hold the days of a track.
-pub fn reads_track_dates(features: Option<&str>) -> bool {
-    features.is_some_and(|words| words.split_whitespace().any(|word| word == TRACK_DATES))
+/// The optional fields a Banana reads. It stops an add-on that sends one it does not know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reads {
+    /// `trackDates`: the days of a track.
+    pub track_dates: bool,
+    /// `artistBanner`: the wide picture of an artist.
+    pub artist_banner: bool,
+}
+
+impl Reads {
+    /// The fields in the features a Banana named.
+    pub fn from_features(features: Option<&str>) -> Self {
+        let has =
+            |name| features.is_some_and(|words| words.split_whitespace().any(|word| word == name));
+        Self {
+            track_dates: has("trackDates"),
+            artist_banner: has("artistBanner"),
+        }
+    }
 }
 
 impl AddonMessage {
-    /// The message as a Banana that does not read `trackDates` takes it.
-    pub fn without_track_dates(mut self) -> Self {
+    /// The message with only the optional fields this Banana reads.
+    pub fn for_banana(mut self, reads: Reads) -> Self {
+        if !reads.artist_banner
+            && let Self::Artist { artist, .. } = &mut self
+        {
+            artist.banner_url = None;
+        }
+        if reads.track_dates {
+            self
+        } else {
+            self.without_track_dates()
+        }
+    }
+
+    fn without_track_dates(mut self) -> Self {
         // Every kind is named, so a new answer with songs does not compile until it is sorted here too.
         let tracks = match &mut self {
             Self::Results { tracks, .. }
@@ -914,15 +945,20 @@ mod tests {
 
     #[test]
     fn days_go_only_to_a_banana_that_names_them_and_in_every_answer_with_tracks() {
-        for (features, reads) in [
-            (Some("artists releaseDate trackDates"), true),
-            (Some("trackDates"), true),
-            (Some("artists releaseDate"), false),
-            (Some("trackDatesLater"), false),
-            (Some(""), false),
-            (None, false),
+        for (features, track_dates, artist_banner) in [
+            (Some("artists releaseDate trackDates"), true, false),
+            (Some("trackDates artistBanner"), true, true),
+            (Some("artists artistBanner"), false, true),
+            (Some("artists releaseDate"), false, false),
+            (Some("trackDatesLater artistBanners"), false, false),
+            (Some(""), false, false),
+            (None, false, false),
         ] {
-            assert_eq!(reads_track_dates(features), reads, "{features:?}");
+            let reads = Reads {
+                track_dates,
+                artist_banner,
+            };
+            assert_eq!(Reads::from_features(features), reads, "{features:?}");
         }
         let track = |release: Option<&str>, upload: Option<&str>| Track {
             release_date: release.map(str::to_owned),
@@ -960,9 +996,49 @@ mod tests {
             let body = serde_json::to_string(&dated).unwrap();
             assert!(body.contains(r#""releaseDate":"2003-06-02""#));
             assert!(body.contains(r#""uploadDate":"2007-09-22""#));
-            assert_eq!(dated.without_track_dates(), plain);
+            let reads = Reads::from_features(Some("trackDates"));
+            assert_eq!(dated.clone().for_banana(reads), dated);
+            assert_eq!(dated.for_banana(Reads::default()), plain);
             assert!(!serde_json::to_string(&plain).unwrap().contains("Date"));
         }
+    }
+
+    #[test]
+    fn a_banner_goes_only_to_a_banana_that_names_it() {
+        let page = |banner: Option<&str>| AddonMessage::Artist {
+            id: 1,
+            artist: Artist {
+                id: "soundcloud:users:1".into(),
+                name: "Uploader".into(),
+                permalink: "https://soundcloud.com/uploader".into(),
+                avatar_url: None,
+                banner_url: banner.map(str::to_owned),
+                description: None,
+                location: None,
+                followers_count: None,
+                track_count: None,
+                playlist_count: None,
+                verified: None,
+            },
+            tracks: Vec::new(),
+            collections: Vec::new(),
+        };
+        let wide = page(Some("https://i1.sndcdn.com/visuals-1-original.jpg"));
+        let body = serde_json::to_string(&wide).unwrap();
+        assert!(body.contains(r#""bannerUrl":"https://i1.sndcdn.com/visuals-1-original.jpg""#));
+        let reads = Reads::from_features(Some("artistBanner"));
+        assert_eq!(wide.clone().for_banana(reads), wide);
+        for old in [Some("artists releaseDate trackDates"), None] {
+            assert_eq!(
+                wide.clone().for_banana(Reads::from_features(old)),
+                page(None)
+            );
+        }
+        assert!(
+            !serde_json::to_string(&page(None))
+                .unwrap()
+                .contains("banner")
+        );
     }
 
     #[test]
@@ -1224,6 +1300,7 @@ mod tests {
                 name: "Uploader".into(),
                 permalink: "https://soundcloud.com/uploader".into(),
                 avatar_url: Some("https://i1.sndcdn.com/avatars-1.jpg".into()),
+                banner_url: None,
                 description: Some("Bio".into()),
                 location: Some("Warsaw, PL".into()),
                 followers_count: Some(100),

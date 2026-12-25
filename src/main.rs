@@ -4,8 +4,8 @@
 use banana_soundcloud::library::{Account, Session};
 use banana_soundcloud::protocol::{
     AccountAction, AddonMessage, CAPABILITIES, ErrorCode, FEATURES_ENV, FrameError, FrameReader,
-    HomeShelf, HostMessage, LibraryList, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame,
-    reads_track_dates, write_frame,
+    HomeShelf, HostMessage, LibraryList, MAX_TO_ADDON, PROTOCOL, Reads, decode_host, encode_frame,
+    write_frame,
 };
 use banana_soundcloud::soundcloud::{
     CatalogSearch, Failure, Http, OPERATION_BUDGET, RealHttp, SoundCloud, verify_web_session,
@@ -517,20 +517,14 @@ fn read_error(error: FrameError) -> String {
     format!("input frame: {error}")
 }
 
-/// Whether this Banana reads the days of a track. It says so in a variable, because released add-ons refuse a new field in
+/// The optional fields this Banana reads. It says so in a variable, because released add-ons refuse a new field in
 /// `hello`, and it stops an add-on that sends a field it does not know.
-static TRACK_DATES: LazyLock<bool> =
-    LazyLock::new(|| reads_track_dates(std::env::var(FEATURES_ENV).ok().as_deref()));
+static READS: LazyLock<Reads> =
+    LazyLock::new(|| Reads::from_features(std::env::var(FEATURES_ENV).ok().as_deref()));
 
 fn send(writer: &Mutex<impl Write>, message: &AddonMessage) -> Result<(), String> {
-    let undated;
-    let message = if *TRACK_DATES {
-        message
-    } else {
-        undated = message.clone().without_track_dates();
-        &undated
-    };
-    let frame = encode_frame(message).map_err(|error| format!("encode frame: {error}"))?;
+    let message = message.clone().for_banana(*READS);
+    let frame = encode_frame(&message).map_err(|error| format!("encode frame: {error}"))?;
     write_frame(&mut *writer.lock().expect("stdout writer"), &frame)
         .map_err(|error| format!("write frame: {error}"))
 }

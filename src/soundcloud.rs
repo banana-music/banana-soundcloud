@@ -510,7 +510,8 @@ impl<H: Http> SoundCloud<H> {
             .get("id")
             .and_then(Value::as_u64)
             .ok_or_else(|| Failure::code(ErrorCode::Failed))?;
-        let artist = map_artist(&user_value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+        let mut artist = map_artist(&user_value).ok_or_else(|| Failure::code(ErrorCode::Failed))?;
+        artist.banner_url = profile_banner(&user_value);
 
         // The playlists need only the user's id, so they are read while the songs are.
         let mut side = self.share();
@@ -1473,6 +1474,7 @@ pub fn map_artist(value: &Value) -> Option<Artist> {
         name,
         permalink,
         avatar_url,
+        banner_url: None,
         description,
         location,
         followers_count,
@@ -1480,6 +1482,19 @@ pub fn map_artist(value: &Value) -> Option<Artist> {
         playlist_count,
         verified,
     })
+}
+
+/// The wide picture a user put across their profile. A profile without one has `visuals: null`.
+fn profile_banner(user: &Value) -> Option<String> {
+    let visuals = user.get("visuals")?;
+    if visuals.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    visuals
+        .get("visuals")?
+        .as_array()?
+        .iter()
+        .find_map(|one| clean_artwork_url(one.get("visual_url")?.as_str()?))
 }
 
 fn map_collection_kind(value: &Value) -> CollectionKind {
@@ -3165,7 +3180,9 @@ mod tests {
         let user_json = r#"{
             "kind":"user","id":42,"username":"Uploader","permalink_url":"https://soundcloud.com/uploader",
             "avatar_url":"https://i1.sndcdn.com/avatars-42-large.jpg","description":"Synth producer",
-            "city":"Warsaw","country_code":"PL","followers_count":1200,"track_count":3,"playlist_count":1,"verified":false
+            "city":"Warsaw","country_code":"PL","followers_count":1200,"track_count":3,"playlist_count":1,"verified":false,
+            "visuals":{"urn":"soundcloud:users:42","enabled":true,"visuals":[{"urn":"soundcloud:visuals:7","entry_time":0,
+                "visual_url":"https://i1.sndcdn.com/visuals-000000000042-AbCdEf-original.jpg"}],"tracking":null}
         }"#;
         let top_tracks_json = r#"{"collection":[
             {"id":101,"title":"Top One","duration":180000,"user":{"username":"Uploader"},"permalink_url":"https://soundcloud.com/uploader/top-one"}
@@ -3196,6 +3213,10 @@ mod tests {
         assert_eq!(artist.name, "Uploader");
         assert_eq!(artist.location.as_deref(), Some("Warsaw, PL"));
         assert_eq!(artist.followers_count, Some(1200));
+        assert_eq!(
+            artist.banner_url.as_deref(),
+            Some("https://i1.sndcdn.com/visuals-000000000042-AbCdEf-original.jpg")
+        );
         let titles: Vec<&str> = tracks.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, vec!["Top One", "Track Two"]);
         assert_eq!(collections.len(), 2);
@@ -3206,6 +3227,27 @@ mod tests {
             collections[1].release_year, None,
             "ordinary playlists do not report created_at as releaseYear"
         );
+    }
+
+    #[test]
+    fn a_profile_without_a_usable_banner_has_none() {
+        const LINK: &str = "https://i1.sndcdn.com/visuals-1-original.jpg";
+        let banner = |visuals: Value| profile_banner(&serde_json::json!({ "visuals": visuals }));
+        let one =
+            |link: &str| serde_json::json!({"enabled": true, "visuals": [{"visual_url": link}]});
+        assert_eq!(banner(one(LINK)).as_deref(), Some(LINK));
+        assert_eq!(profile_banner(&serde_json::json!({})), None);
+        for none in [
+            Value::Null,
+            serde_json::json!({"enabled": false, "visuals": [{"visual_url": LINK}]}),
+            serde_json::json!({"enabled": true, "visuals": []}),
+            serde_json::json!({"enabled": true, "visuals": [{"visual_url": null}]}),
+            serde_json::json!([LINK]),
+            one("https://evil.test/visuals-1-original.jpg"),
+            one("http://i1.sndcdn.com/visuals-1-original.jpg"),
+        ] {
+            assert_eq!(banner(none.clone()), None, "{none}");
+        }
     }
 
     #[test]
