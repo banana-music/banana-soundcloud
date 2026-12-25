@@ -22,6 +22,8 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that sea
 
 ## Install
 
+This works in Banana on Windows x64. A release that has the file `banana-soundcloud-macos` also holds the add-on for Macs with Apple silicon, from macOS 15 on. Banana can't install add-ons on a Mac yet.
+
 1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
 2. Find SoundCloud (unofficial) and press Install.
 3. Turn it on. Newly installed add-ons start off.
@@ -97,9 +99,19 @@ It calls SoundCloud's public web pages and is not part of CI.
 
 ## Releases
 
-Pushing a tag `v<version>` runs `.github/workflows/release.yml` as two jobs on `windows-latest`, with every GitHub Action pinned to a full commit SHA and the compiler pinned in `rust-toolchain.toml`.
+Pushing a tag `v<version>` runs `.github/workflows/release.yml` as three jobs, with every GitHub Action pinned to a full commit SHA and the compiler pinned in `rust-toolchain.toml`.
 
-1. The `build` job runs with read-only permissions and no secrets. It executes `cargo test --locked`, builds `banana-soundcloud.exe` in release mode, and uploads only the executable artifact.
-2. The `release` job runs in the protected `release-sign` GitHub Environment. It downloads the executable, stages `bin/banana-soundcloud.exe` with `addon.json`, generates `banana-addon.json` (failing on tag/version mismatch or size limits), signs the exact index bytes with Ed25519 into `banana-addon.json.sig`, verifies the signature against `BANANA_ADDON_PUBLIC_KEY`, and uploads all four files as a draft GitHub release to be published by hand.
+1. The `build` job runs on `windows-latest` with read-only permissions and no secrets. It executes `cargo test --locked`, builds `banana-soundcloud.exe` in release mode, and uploads only the executable artifact.
+2. The `build-macos` job does the same on `macos-15`. `scripts/build-macos.sh` builds and checks `banana-soundcloud-macos`.
+3. The `release` job runs on `windows-latest` in the protected `release-sign` GitHub Environment, and only when both builds passed. It downloads the programs, stages them with `addon.json`, generates a file list for each system (failing on tag/version mismatch or size limits), signs the exact bytes of each list with Ed25519 into its `.sig`, verifies the signatures against `BANANA_ADDON_PUBLIC_KEY`, and uploads all eight files as a draft GitHub release to be published by hand.
 
-The signing key lives in the `release-sign` secret `BANANA_ADDON_SIGNING_KEY`, paired with the `BANANA_ADDON_PUBLIC_KEY` variable. Both use 32 raw bytes encoded as 64 hex characters or base64. `scripts/make-release.ps1` runs the same packaging steps locally into `dist/` for dry runs and skips signing when the secret is unset. Release `v0.1.0` was published on 2026-12-21.
+| | Windows | macOS |
+|---|---|---|
+| File list | `banana-addon.json` | `banana-addon-macos.json` |
+| Signature | `banana-addon.json.sig` | `banana-addon-macos.json.sig` |
+| Manifest, installed as `addon.json` | `addon.json` | `addon-macos.json` |
+| Program | `banana-soundcloud.exe`, installed as `bin/banana-soundcloud.exe` | `banana-soundcloud-macos`, installed as `bin/banana-soundcloud` |
+
+`addon-macos.json` is made from `addon.json` during the release. Only the path of the program differs, so `addon.json` is the one manifest to edit.
+
+The signing key lives in the `release-sign` secret `BANANA_ADDON_SIGNING_KEY`, paired with the `BANANA_ADDON_PUBLIC_KEY` variable. Both use 32 raw bytes encoded as 64 hex characters or base64. `scripts/make-release.ps1` runs the packaging steps for Windows locally into `dist/` for dry runs and skips signing when the secret is unset. Release `v0.1.0` was published on 2026-12-21.
