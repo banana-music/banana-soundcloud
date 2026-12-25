@@ -5,7 +5,7 @@ Unofficial. Use at your own risk.
   <img src="docs/assets/banana-soundcloud-hero-light.png" alt="Banana plus SoundCloud: an optional add-on that brings SoundCloud to Banana. Use at your own risk." width="100%" />
 </picture>
 
-An optional add-on for [Banana](https://github.com/banana-music/banana) that searches for SoundCloud tracks, artists, albums and playlists, resolves pasted SoundCloud track links, and loads public artist and album/playlist pages without an account. If you sign in to SoundCloud in Banana, it also lists your own library. Banana works fine without it.
+An optional add-on for [Banana](https://github.com/banana-music/banana) that searches for SoundCloud tracks, artists, albums and playlists, resolves pasted SoundCloud track links, and loads public artist and album/playlist pages without an account. If you sign in to SoundCloud in Banana, it also lists your own library.
 
 > [!WARNING]
 > Use at your own risk. This add-on is unofficial and not endorsed by SoundCloud. It calls SoundCloud's public web API, which SoundCloud probably forbids, and SoundCloud can change or block it at any time.
@@ -15,7 +15,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that sea
 - Search SoundCloud from Banana's search bar. The add-on returns up to 50 tracks per search; Banana may show fewer when text is long.
 - Browse public SoundCloud artist profiles (tracks, albums, and playlists) and album/playlist pages. A Banana that can page song lists shows all of an artist's tracks and every song of an album or playlist, a page at a time. A Banana that can read song dates also gets the date of each song.
 - With Autoplay on in Banana, the music goes on after your last SoundCloud song with songs SoundCloud considers similar. No account needed. Previews and songs SoundCloud's player can't play are left out, and SoundCloud often has none for a song it only previews.
-- After you sign in, see your liked songs, your playlists, the playlists you liked and the artists you follow. This is read only: the add-on never likes, follows or edits anything. Private songs are left out, because SoundCloud's official player cannot play them.
+- After you sign in, see your liked songs, your playlists, the playlists you liked and the artists you follow. This is read only. Private songs are left out, because SoundCloud's official player cannot play them.
 - In a Banana that has SoundCloud on Home: SoundCloud's trending songs and the playlists it picks for everyone, and after you sign in the songs you played lately on SoundCloud, new songs from artists you follow and songs SoundCloud picks for you. Banana asks only while that part of Home is shown.
 - The add-on also implements `resolve` for public SoundCloud track links, including `on.soundcloud.com` share links, refusing playlists, profiles, and other sites with `unsupported`. Banana does not call `resolve` yet; pasted links currently go through Banana's own code, which refuses `on.soundcloud.com` short links.
 - This add-on handles no audio and scrapes no stream URLs. Banana plays every track through SoundCloud's official Widget at the original permalink, so the uploader keeps the play and the credit.
@@ -28,7 +28,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that sea
 
 Version 0.4.0 and later need a Banana that can ask for similar songs. An older Banana keeps the version you already have, and it can't install these versions from scratch.
 
-To remove it, press Uninstall and then Confirm uninstall on the same card. That deletes the add-on and its saved data. Banana keeps working without it.
+To remove it, press Uninstall and then Confirm uninstall on the same card. That deletes the add-on and its saved data.
 
 ## For developers
 
