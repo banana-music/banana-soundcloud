@@ -120,6 +120,14 @@ pub trait Http {
     ) -> Result<HttpResponse, HttpError>;
 }
 
+/// Windows judges the certificates, as for Banana's own downloads. A virus scanner or a work network that reads HTTPS
+/// signs with its own certificate, which is in the Windows store and in no built-in list.
+fn windows_certificates() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build()
+}
+
 /// HTTPS client for the public SoundCloud pages and API.
 #[derive(Clone, Debug)]
 pub struct RealHttp {
@@ -133,6 +141,7 @@ impl Default for RealHttp {
         let agent = |redirects| {
             ureq::Agent::config_builder()
                 .https_only(true)
+                .tls_config(windows_certificates())
                 .max_redirects(redirects)
                 .max_response_header_size(32 * 1024)
                 // Keep a connection for each parallel search endpoint and one for browsing.
@@ -2146,6 +2155,17 @@ mod tests {
             _token: &AccountToken,
         ) -> Result<HttpResponse, HttpError> {
             panic!("no session is ever sent for a search, a link or a public page")
+        }
+    }
+
+    #[test]
+    fn windows_judges_the_certificates() {
+        let http = RealHttp::default();
+        for agent in [&http.agent, &http.account] {
+            assert!(matches!(
+                agent.config().tls_config().root_certs(),
+                ureq::tls::RootCerts::PlatformVerifier
+            ));
         }
     }
 
@@ -4274,6 +4294,7 @@ pub fn verify_web_session(
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .https_only(true)
+        .tls_config(windows_certificates())
         // A redirect could carry the token to another host, so none is followed.
         .max_redirects(0)
         .max_response_header_size(32 * 1024)
