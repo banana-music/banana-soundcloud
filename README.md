@@ -64,13 +64,14 @@ src/main.rs               hello handshake and request loop
 tests/manifest.rs         manifest, README, and workflow checks
 tests/fixtures/           recorded SoundCloud JSON shapes used by offline tests
 tools/                    release index and signing helpers
-scripts/make-release.ps1  local release build, hash, index, and sign
+scripts/make-release.ps1  local release build for Windows, hash, index, and sign
+scripts/build-macos.sh    release program for macOS, and its checks
 .github/workflows/        CI on pushes and pull requests; release on v* tags
 ```
 
 ## Build and test
 
-Building requires Rust with the MSVC toolchain on Windows x64 (`rust-toolchain.toml` pins 1.97.1). Node.js 22 is needed only for the release tools.
+Building requires Rust (`rust-toolchain.toml` pins 1.97.1), with the MSVC toolchain on Windows x64 or Apple's command line tools on a Mac. Node.js 22 is needed only for the release tools.
 
 ```
 cargo build --release --locked
@@ -78,6 +79,12 @@ cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 node --test tools/release-tools.test.mjs
+```
+
+On a Mac with Apple silicon, this builds the program that a release has for macOS. The script checks that it starts and needs nothing that macOS doesn't have:
+
+```
+bash scripts/build-macos.sh
 ```
 
 Tests run offline against fixture JSON and a fake HTTP layer. One optional live test is ignored by default and runs only when requested:
