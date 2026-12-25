@@ -241,6 +241,28 @@ pub struct Track {
     /// The day it was put on SoundCloud, when no release day is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_date: Option<String>,
+    /// The recording's ISRC from the label's data, in its one form (see [`clean_isrc`]), only for a Banana that reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
+}
+
+/// An ISRC in its one form: two letters, three letters or digits, seven digits, upper case. Labels often write it with
+/// dashes or in lower case; anything else is `None`.
+pub fn clean_isrc(raw: &str) -> Option<String> {
+    let code: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let bytes = code.as_bytes();
+    let fine = bytes.len() == 12
+        && bytes[..2].iter().all(u8::is_ascii_uppercase)
+        && bytes[2..5]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && bytes[5..].iter().all(u8::is_ascii_digit);
+    fine.then_some(code)
 }
 
 /// Public profile metadata for an artist (SoundCloud user).
@@ -434,6 +456,8 @@ pub struct Reads {
     pub track_dates: bool,
     /// `artistBanner`: the wide picture of an artist.
     pub artist_banner: bool,
+    /// `isrc`: the code of a track's recording.
+    pub isrc: bool,
 }
 
 impl Reads {
@@ -444,6 +468,7 @@ impl Reads {
         Self {
             track_dates: has("trackDates"),
             artist_banner: has("artistBanner"),
+            isrc: has("isrc"),
         }
     }
 }
@@ -456,14 +481,14 @@ impl AddonMessage {
         {
             artist.banner_url = None;
         }
-        if reads.track_dates {
+        if reads.track_dates && reads.isrc {
             self
         } else {
-            self.without_track_dates()
+            self.without_track_fields(reads)
         }
     }
 
-    fn without_track_dates(mut self) -> Self {
+    fn without_track_fields(mut self, reads: Reads) -> Self {
         // Every kind is named, so a new answer with songs does not compile until it is sorted here too.
         let tracks = match &mut self {
             Self::Results { tracks, .. }
@@ -478,8 +503,13 @@ impl AddonMessage {
             | Self::Error { .. } => return self,
         };
         for track in tracks {
-            track.release_date = None;
-            track.upload_date = None;
+            if !reads.track_dates {
+                track.release_date = None;
+                track.upload_date = None;
+            }
+            if !reads.isrc {
+                track.isrc = None;
+            }
         }
         self
     }
@@ -856,6 +886,7 @@ mod tests {
             artwork_url: Some("https://i1.sndcdn.com/artworks-abc-large.jpg".into()),
             release_date: None,
             upload_date: None,
+            isrc: None,
         };
         let message = AddonMessage::Results {
             id: 5,
@@ -910,6 +941,7 @@ mod tests {
             artwork_url: None,
             release_date: None,
             upload_date: None,
+            isrc: None,
         }
     }
 
@@ -957,6 +989,7 @@ mod tests {
             let reads = Reads {
                 track_dates,
                 artist_banner,
+                isrc: false,
             };
             assert_eq!(Reads::from_features(features), reads, "{features:?}");
         }
@@ -1001,6 +1034,59 @@ mod tests {
             assert_eq!(dated.for_banana(Reads::default()), plain);
             assert!(!serde_json::to_string(&plain).unwrap().contains("Date"));
         }
+    }
+
+    #[test]
+    fn an_isrc_goes_out_only_in_its_one_form_and_only_to_a_banana_that_reads_it() {
+        assert_eq!(clean_isrc("usrc17607839").as_deref(), Some("USRC17607839"));
+        assert_eq!(
+            clean_isrc(" US-RC1-76-07839 ").as_deref(),
+            Some("USRC17607839")
+        );
+        for bad in [
+            "",
+            "USRC1760783",
+            "USRC176078390",
+            "1SRC17607839",
+            "USRC1760783X",
+            "US RC17607839",
+            "USRÇ17607839",
+            "<script>xxxx",
+        ] {
+            assert_eq!(clean_isrc(bad), None, "{bad:?}");
+        }
+        assert!(Reads::from_features(Some("trackDates isrc")).isrc);
+        for old in [Some("trackDates artistBanner"), Some("isrcs"), None] {
+            assert!(!Reads::from_features(old).isrc, "{old:?}");
+        }
+        let coded = AddonMessage::Results {
+            id: 1,
+            tracks: vec![Track {
+                isrc: Some("USRC17607839".into()),
+                release_date: Some("2003-06-02".into()),
+                ..slim_track()
+            }],
+        };
+        let body = serde_json::to_string(&coded).unwrap();
+        assert!(body.contains(r#""isrc":"USRC17607839""#));
+        assert_eq!(decode_addon(body.as_bytes()).unwrap(), coded);
+        let both = Reads::from_features(Some("trackDates isrc"));
+        assert_eq!(coded.clone().for_banana(both), coded);
+        let dated_only = AddonMessage::Results {
+            id: 1,
+            tracks: vec![Track {
+                release_date: Some("2003-06-02".into()),
+                ..slim_track()
+            }],
+        };
+        assert_eq!(
+            coded
+                .clone()
+                .for_banana(Reads::from_features(Some("trackDates"))),
+            dated_only
+        );
+        let plain = coded.for_banana(Reads::default());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("isrc"));
     }
 
     #[test]
