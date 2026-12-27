@@ -1374,6 +1374,7 @@ fn map_any_track(value: &Value) -> Option<Track> {
                 .and_then(clean_artwork_url)
         });
     let (release_date, upload_date) = track_days(value);
+    let uploader_verified = value.pointer("/user/verified").and_then(Value::as_bool) == Some(true);
     Some(Track {
         id: format!("soundcloud:tracks:{id}"),
         title,
@@ -1385,6 +1386,7 @@ fn map_any_track(value: &Value) -> Option<Track> {
         release_date,
         upload_date,
         isrc,
+        uploader_verified,
     })
 }
 
@@ -2540,6 +2542,7 @@ mod tests {
                 release_date: None,
                 upload_date: None,
                 isrc: None,
+                uploader_verified: false,
             }
         );
         assert_eq!(
@@ -2555,6 +2558,7 @@ mod tests {
                 release_date: None,
                 upload_date: None,
                 isrc: None,
+                uploader_verified: false,
             }
         );
         // A response that is not a search answer is failed, not empty.
@@ -2882,6 +2886,7 @@ mod tests {
                 release_date: None,
                 upload_date: None,
                 isrc: None,
+                uploader_verified: false,
             }
         );
         let seen = cloud.http.seen();
@@ -3122,6 +3127,24 @@ mod tests {
             r#","isrc":"USRC17607839""#,
         ] {
             assert_eq!(isrc(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn a_track_says_when_its_uploader_is_verified() {
+        for (user, verified) in [
+            (r#","verified":true"#, true),
+            (r#","verified":false"#, false),
+            (r#","verified":null"#, false),
+            (r#","verified":"true""#, false),
+            (r#","badges":{"verified":true}"#, false),
+            ("", false),
+        ] {
+            let raw = format!(
+                r#"{{"id":1,"title":"T","user":{{"username":"A"{user}}},"permalink_url":"https://soundcloud.com/a/t"}}"#
+            );
+            let track = map_track(&serde_json::from_str(&raw).unwrap()).unwrap();
+            assert_eq!(track.uploader_verified, verified, "{user}");
         }
     }
 

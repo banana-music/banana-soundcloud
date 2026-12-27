@@ -244,6 +244,9 @@ pub struct Track {
     /// The recording's ISRC from the label's data, in its one form (see [`clean_isrc`]), only for a Banana that reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isrc: Option<String>,
+    /// SoundCloud verified the account that uploaded it. Only for a Banana that reads it, and left out when it didn't.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uploader_verified: bool,
 }
 
 /// An ISRC in its one form: two letters, three letters or digits, seven digits, upper case. Labels often write it with
@@ -458,6 +461,8 @@ pub struct Reads {
     pub artist_banner: bool,
     /// `isrc`: the code of a track's recording.
     pub isrc: bool,
+    /// `uploaderVerified`: whether the account behind a track is verified.
+    pub uploader_verified: bool,
 }
 
 impl Reads {
@@ -469,6 +474,7 @@ impl Reads {
             track_dates: has("trackDates"),
             artist_banner: has("artistBanner"),
             isrc: has("isrc"),
+            uploader_verified: has("uploaderVerified"),
         }
     }
 }
@@ -481,7 +487,7 @@ impl AddonMessage {
         {
             artist.banner_url = None;
         }
-        if reads.track_dates && reads.isrc {
+        if reads.track_dates && reads.isrc && reads.uploader_verified {
             self
         } else {
             self.without_track_fields(reads)
@@ -509,6 +515,9 @@ impl AddonMessage {
             }
             if !reads.isrc {
                 track.isrc = None;
+            }
+            if !reads.uploader_verified {
+                track.uploader_verified = false;
             }
         }
         self
@@ -887,6 +896,7 @@ mod tests {
             release_date: None,
             upload_date: None,
             isrc: None,
+            uploader_verified: false,
         };
         let message = AddonMessage::Results {
             id: 5,
@@ -942,6 +952,7 @@ mod tests {
             release_date: None,
             upload_date: None,
             isrc: None,
+            uploader_verified: false,
         }
     }
 
@@ -990,6 +1001,7 @@ mod tests {
                 track_dates,
                 artist_banner,
                 isrc: false,
+                uploader_verified: false,
             };
             assert_eq!(Reads::from_features(features), reads, "{features:?}");
         }
@@ -1087,6 +1099,39 @@ mod tests {
         );
         let plain = coded.for_banana(Reads::default());
         assert!(!serde_json::to_string(&plain).unwrap().contains("isrc"));
+    }
+
+    #[test]
+    fn a_verified_uploader_goes_only_to_a_banana_that_names_it() {
+        let results = |uploader_verified| AddonMessage::Results {
+            id: 1,
+            tracks: vec![Track {
+                uploader_verified,
+                ..slim_track()
+            }],
+        };
+        let verified = results(true);
+        let body = serde_json::to_string(&verified).unwrap();
+        assert!(body.contains(r#""uploaderVerified":true"#));
+        assert_eq!(decode_addon(body.as_bytes()).unwrap(), verified);
+        for named in ["uploaderVerified", "trackDates isrc uploaderVerified"] {
+            let reads = Reads::from_features(Some(named));
+            assert_eq!(verified.clone().for_banana(reads), verified, "{named}");
+        }
+        // Banana 0.2.4 and older don't know the field.
+        for old in [
+            Some(
+                "artists releaseDate trackDates appearsOn playbackReason artistBanner outputReason isrc",
+            ),
+            Some("uploaderVerifiedLater"),
+            None,
+        ] {
+            let sent = verified.clone().for_banana(Reads::from_features(old));
+            assert_eq!(sent, results(false), "{old:?}");
+        }
+        // An account that isn't verified is not named to any Banana.
+        let body = serde_json::to_string(&results(false)).unwrap();
+        assert!(!body.contains("erified"));
     }
 
     #[test]
