@@ -194,6 +194,7 @@ fn a_request_before_hello_or_with_unknown_fields_is_refused_without_an_answer() 
 
 /// A clean Windows has no Visual C++ runtime, and a program that needs it does not start there. `RUSTFLAGS` in the
 /// environment replaces `.cargo/config.toml`, so the finished program is what counts.
+#[cfg(windows)]
 #[test]
 fn the_program_needs_no_visual_c_runtime() {
     let program = std::fs::read(env!("CARGO_BIN_EXE_banana-soundcloud")).unwrap();
@@ -205,4 +206,30 @@ fn the_program_needs_no_visual_c_runtime() {
     assert!(needs(b"kernel32.dll"), "the names can be found");
     assert!(!needs(b"vcruntime140"));
     assert!(!needs(b"msvcp140"));
+}
+
+/// The same for a Mac: a library from anywhere but macOS, such as Homebrew, is missing on most of them.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_program_needs_only_the_libraries_of_macos() {
+    let listed = Command::new("/usr/bin/otool")
+        .arg("-L")
+        .arg(env!("CARGO_BIN_EXE_banana-soundcloud"))
+        .output()
+        .expect("otool, from Apple's command line tools");
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    // The first line names the program itself.
+    let libraries: Vec<&str> = listed.lines().skip(1).map(str::trim).collect();
+    assert!(
+        libraries
+            .iter()
+            .any(|library| library.starts_with("/usr/lib/libSystem.")),
+        "the names can be found"
+    );
+    for library in libraries {
+        assert!(
+            library.starts_with("/usr/lib/") || library.starts_with("/System/Library/"),
+            "{library}"
+        );
+    }
 }

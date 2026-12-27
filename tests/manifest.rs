@@ -202,6 +202,8 @@ fn workflows_keep_live_calls_out_of_ci_and_sign_only_on_tags() {
         "cargo test",
         "node --test tools/release-tools.test.mjs",
         "windows-latest",
+        "macos-15",
+        "bash scripts/build-macos.sh",
         "persist-credentials: false",
     ] {
         assert!(ci.contains(needle), "CI runs {needle}");
@@ -219,9 +221,44 @@ fn workflows_keep_live_calls_out_of_ci_and_sign_only_on_tags() {
     assert!(release.contains("--draft"));
     assert!(release.contains("persist-credentials: false"));
     assert!(release.contains("banana-addon.json.sig"));
+    let (builds, signing) = release.split_once("\n  release:").expect("a release job");
+    assert!(
+        !builds.contains("secrets."),
+        "the jobs that build get no secret"
+    );
+    assert!(
+        signing.contains("needs: [build, build-macos]"),
+        "neither system is released without the other"
+    );
+    for list in ["banana-addon.json", "banana-addon-macos.json"] {
+        let sign = format!(
+            "run: node tools/sign-index.mjs dist/{list} dist/{list}.sig --require-public-key"
+        );
+        assert!(
+            signing.lines().any(|line| line.trim() == sign),
+            "{list} is signed and checked"
+        );
+    }
+    assert!(Path::new("scripts/build-macos.sh").is_file());
     assert!(Path::new("rust-toolchain.toml").is_file());
     assert!(Path::new("tools/release-tools.test.mjs").is_file());
-    for asset in ["banana-soundcloud.exe", "addon.json", "banana-addon.json"] {
-        assert!(release.contains(asset), "release mentions {asset}");
+    let upload = release
+        .lines()
+        .find(|line| line.trim_start().starts_with("gh release create "))
+        .expect("the step that makes the draft");
+    for asset in [
+        "dist/bin/banana-soundcloud.exe",
+        "dist/addon.json",
+        "dist/banana-addon.json",
+        "dist/banana-addon.json.sig",
+        "dist/bin/banana-soundcloud-macos",
+        "dist/addon-macos.json",
+        "dist/banana-addon-macos.json",
+        "dist/banana-addon-macos.json.sig",
+    ] {
+        assert!(
+            upload.split(' ').any(|word| word == asset),
+            "the release has {asset}"
+        );
     }
 }
