@@ -16,6 +16,7 @@ use std::io::Read;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use ureq::config::IpFamily;
 use url::Url;
 
 pub const API_BASE: &str = "https://api-v2.soundcloud.com";
@@ -129,6 +130,13 @@ fn windows_certificates() -> ureq::tls::TlsConfig {
         .build()
 }
 
+/// Banana's sandbox on the Mac refuses IPv6, and a refused address ends the call before the next one is tried.
+const IP_FAMILY: IpFamily = if cfg!(target_os = "macos") {
+    IpFamily::Ipv4Only
+} else {
+    IpFamily::Any
+};
+
 /// HTTPS client for the public SoundCloud pages and API.
 #[derive(Clone, Debug)]
 pub struct RealHttp {
@@ -142,6 +150,7 @@ impl Default for RealHttp {
         let agent = |redirects| {
             ureq::Agent::config_builder()
                 .https_only(true)
+                .ip_family(IP_FAMILY)
                 .tls_config(windows_certificates())
                 .max_redirects(redirects)
                 .max_response_header_size(32 * 1024)
@@ -2189,6 +2198,19 @@ mod tests {
                 agent.config().tls_config().root_certs(),
                 ureq::tls::RootCerts::PlatformVerifier
             ));
+        }
+    }
+
+    #[test]
+    fn only_the_mac_leaves_ipv6_out() {
+        let http = RealHttp::default();
+        let session = session_agent(Duration::from_secs(1));
+        for agent in [&http.agent, &http.account, &session] {
+            let family = agent.config().ip_family();
+            #[cfg(target_os = "macos")]
+            assert_eq!(family, IpFamily::Ipv4Only);
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(family, IpFamily::Any);
         }
     }
 
@@ -4370,6 +4392,22 @@ pub fn parse_account_check(status: u16, body: &[u8]) -> Result<AccountCheck, Fai
     })
 }
 
+/// The client that checks a web session.
+fn session_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .https_only(true)
+        .ip_family(IP_FAMILY)
+        .tls_config(windows_certificates())
+        // A redirect could carry the token to another host, so none is followed.
+        .max_redirects(0)
+        .max_response_header_size(32 * 1024)
+        .http_status_as_error(false)
+        .user_agent(USER_AGENT)
+        .build()
+        .new_agent()
+}
+
 /// Checks a SoundCloud web session token against `api-v2.soundcloud.com/me`. The token is sent only to that host, as
 /// the `oauth_token` cookie and an `Authorization: OAuth` header, on a request that never follows redirects. It is
 /// never logged, stored or cloned beyond the frame that delivered it. Only a 401 or 403 from SoundCloud means the
@@ -4392,18 +4430,7 @@ pub fn verify_web_session(
             user_id: None,
         });
     }
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .https_only(true)
-        .tls_config(windows_certificates())
-        // A redirect could carry the token to another host, so none is followed.
-        .max_redirects(0)
-        .max_response_header_size(32 * 1024)
-        .http_status_as_error(false)
-        .user_agent(USER_AGENT)
-        .build()
-        .new_agent();
-    let response = agent
+    let response = session_agent(timeout)
         .get("https://api-v2.soundcloud.com/me")
         .header("Accept", "application/json")
         .header("Authorization", &format!("OAuth {exposed}"))
