@@ -22,7 +22,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that sea
 
 ## Install
 
-This works in Banana on Windows x64. A release that has the file `banana-soundcloud-macos` also holds the add-on for Macs with Apple silicon, from macOS 15 on. Banana can't install add-ons on a Mac yet.
+This works in Banana on Windows x64. A release that has the file `banana-soundcloud-macos` also holds the add-on for Macs with Apple silicon, from macOS 15 on. The steps are the same in a Banana for Mac that offers this add-on.
 
 1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
 2. Find SoundCloud (unofficial) and press Install.
